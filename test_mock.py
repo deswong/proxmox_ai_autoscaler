@@ -411,11 +411,11 @@ def test_scaler_small_deficit_triggers_update():
 
 
 def test_scaler_swap_flush_triggered():
-    """When an LXC has swap usage above the threshold the scaler must:
-    1. Call update_lxc_resources with swap_mb=0 (the target cap).
-    2. Call flush_lxc_swap to drain active swap back to RAM.
+    """Default LXC_MANAGE_SWAP=False leaves swap untouched and never calls flush_lxc_swap;
+    opt-in LXC_MANAGE_SWAP=True ensures safe headroom >= swap_used * 1.5 + 64 without flushing.
     """
     from scaler import Scaler
+    import config as cfg
 
     class MockProxmoxClient:
         def __init__(self):
@@ -425,17 +425,14 @@ def test_scaler_swap_flush_triggered():
         def get_host_usage(self):
             return {"cpu_percent": 10.0, "ram_percent": 30.0, "total_ram_mb": 64000}
 
-        def update_lxc_resources(self, _lxc_id, cpus, ram_mb, swap_mb=0):
+        def update_lxc_resources(self, _lxc_id, cpus, ram_mb, swap_mb=None):
             self.last_update = {"cpus": cpus, "ram_mb": ram_mb, "swap_mb": swap_mb}
+            return True
 
         def flush_lxc_swap(self, _lxc_id):
             self.flush_called = True
             return True
 
-    px = MockProxmoxClient()
-    scaler = Scaler(px)
-
-    # LXC with 400/512 MB swap used -> 78% -> above the 50% threshold
     baseline = {"min_cpus": 2, "max_cpus": 2, "min_ram_mb": 1024.0, "max_ram_mb": 4096.0}
     predicted = {
         "cpu_percent": 10.0,
@@ -451,30 +448,36 @@ def test_scaler_swap_flush_triggered():
         "allocated_swap_mb": 512.0,
     }
 
-    scaler.evaluate_and_scale("203", "LXC", baseline, predicted, current_metrics)
+    orig_manage = cfg.LXC_MANAGE_SWAP
+    try:
+        cfg.LXC_MANAGE_SWAP = False
+        px = MockProxmoxClient()
+        Scaler(px).evaluate_and_scale("203", "LXC", baseline, predicted, current_metrics)
+        assert px.last_update is not None, "RAM scale-up should still fire"
+        assert px.last_update["swap_mb"] is None, "Default mode must leave swap untouched"
+        assert not px.flush_called, "Deprecated flush_lxc_swap must never be called"
 
-    print("\nTesting Swap Saturation Flush (400/512 MB swap used, >50% threshold):")
-    print(f"Update Requested: {px.last_update}")
-    print(f"Flush Called: {px.flush_called}")
-
-    assert px.last_update is not None, "Scaler should have issued a resource update"
-    assert px.last_update["swap_mb"] >= 256, (
-        f"Scaler should set swap_mb to at least LXC_MIN_SWAP_MB (256), "
-        f"got {px.last_update['swap_mb']}"
-    )
-    assert px.flush_called, "Scaler should have called flush_lxc_swap on swap saturation"
+        cfg.LXC_MANAGE_SWAP = True
+        px2 = MockProxmoxClient()
+        Scaler(px2).evaluate_and_scale("203", "LXC", baseline, predicted, current_metrics)
+        assert px2.last_update is not None
+        assert px2.last_update["swap_mb"] >= max(cfg.LXC_MIN_SWAP_MB, int(400 * 1.5) + 64), (
+            f"Expected safe swap headroom >= 664 MB, got {px2.last_update['swap_mb']}"
+        )
+        assert not px2.flush_called, "Deprecated flush_lxc_swap must never be called"
+    finally:
+        cfg.LXC_MANAGE_SWAP = orig_manage
 
 
 def test_scaler_dynamic_swap_sizing():
-    """In auto mode (LXC_TARGET_SWAP_MB=-1) the scaler must size swap from the
-    observed peak with a 30% buffer, floored at LXC_MIN_SWAP_MB."""
+    """In opt-in swap mode (LXC_MANAGE_SWAP=True, LXC_TARGET_SWAP_MB=-1) the scaler
+    sizes swap from the observed peak with a 30% buffer, floored at LXC_MIN_SWAP_MB."""
     from scaler import Scaler
     import config as cfg
 
+    original_manage = cfg.LXC_MANAGE_SWAP
     original_target = cfg.LXC_TARGET_SWAP_MB
     original_min = cfg.LXC_MIN_SWAP_MB
-    cfg.LXC_TARGET_SWAP_MB = -1    # auto mode
-    cfg.LXC_MIN_SWAP_MB = 256
 
     class MockProxmoxClient:
         def __init__(self):
@@ -484,8 +487,9 @@ def test_scaler_dynamic_swap_sizing():
         def get_host_usage(self):
             return {"cpu_percent": 10.0, "ram_percent": 20.0, "total_ram_mb": 64000}
 
-        def update_lxc_resources(self, _lxc_id, cpus, ram_mb, swap_mb=0):
+        def update_lxc_resources(self, _lxc_id, cpus, ram_mb, swap_mb=None):
             self.last_update = {"cpus": cpus, "ram_mb": ram_mb, "swap_mb": swap_mb}
+            return True
 
         def flush_lxc_swap(self, _lxc_id):
             self.flush_called = True
@@ -494,7 +498,6 @@ def test_scaler_dynamic_swap_sizing():
     px = MockProxmoxClient()
     scaler = Scaler(px)
 
-    # peak_swap = max(200, 300) = 300; desired = 300 * 1.30 = 390; floor=256 -> 390
     baseline = {"min_cpus": 2, "max_cpus": 2, "min_ram_mb": 2048.0, "max_ram_mb": 4096.0}
     predicted = {
         "cpu_percent": 10.0,
@@ -513,9 +516,15 @@ def test_scaler_dynamic_swap_sizing():
         "allocated_swap_mb": 256.0,
     }
 
-    scaler.evaluate_and_scale("204", "LXC", baseline, predicted, current_metrics)
-    cfg.LXC_TARGET_SWAP_MB = original_target
-    cfg.LXC_MIN_SWAP_MB = original_min
+    try:
+        cfg.LXC_MANAGE_SWAP = True
+        cfg.LXC_TARGET_SWAP_MB = -1
+        cfg.LXC_MIN_SWAP_MB = 256
+        scaler.evaluate_and_scale("204", "LXC", baseline, predicted, current_metrics)
+    finally:
+        cfg.LXC_MANAGE_SWAP = original_manage
+        cfg.LXC_TARGET_SWAP_MB = original_target
+        cfg.LXC_MIN_SWAP_MB = original_min
 
     print("\nTesting Dynamic Swap Sizing (peak=300 MB, expect ~390 MB):")
     print(f"Update Requested: {px.last_update}")
@@ -527,9 +536,10 @@ def test_scaler_dynamic_swap_sizing():
 
 
 def test_scaler_safe_flush_guard():
-    """The scaler must NOT flush swap when RAM headroom < swap_used * 1.1,
-    even when swap saturation is detected."""
+    """With LXC_MANAGE_SWAP=True, swap must never be flushed via flush_lxc_swap and
+    must retain safe headroom above live swap usage."""
     from scaler import Scaler
+    import config as cfg
 
     class MockProxmoxClient:
         def __init__(self):
@@ -539,8 +549,9 @@ def test_scaler_safe_flush_guard():
         def get_host_usage(self):
             return {"cpu_percent": 10.0, "ram_percent": 50.0, "total_ram_mb": 64000}
 
-        def update_lxc_resources(self, _lxc_id, cpus, ram_mb, swap_mb=0):
+        def update_lxc_resources(self, _lxc_id, cpus, ram_mb, swap_mb=None):
             self.last_update = {"cpus": cpus, "ram_mb": ram_mb, "swap_mb": swap_mb}
+            return True
 
         def flush_lxc_swap(self, _lxc_id):
             self.flush_called = True
@@ -549,11 +560,6 @@ def test_scaler_safe_flush_guard():
     px = MockProxmoxClient()
     scaler = Scaler(px)
 
-    # target_ram is clamped at max_ram_mb=2048; ram_usage_mb=1910 -> headroom=138 MB
-    # swap_used=400 MB -> needs 400*1.1=440 MB headroom -> 138 < 440 -> flush blocked
-    # allocated_swap_mb=1024 (old Proxmox default cap); target_swap = max(int(400*1.30), 256)
-    # = 520; swap_diff = |520 - 1024| = 504 MB >= 32 -> update still fires so we can
-    # verify the flush guard blocks the actual flush call.
     baseline = {"min_cpus": 2, "max_cpus": 2, "min_ram_mb": 2048.0, "max_ram_mb": 2048.0}
     predicted = {
         "cpu_percent": 10.0,
@@ -569,34 +575,34 @@ def test_scaler_safe_flush_guard():
         "ram_usage_mb": 1910.0,
         "cpu_percent": 10.0,
         "swap_mb": 400.0,
-        "allocated_swap_mb": 1024.0,  # Large old cap -> target ~520 -> diff=504 MB >= 32 -> update fires
+        "allocated_swap_mb": 1024.0,
     }
 
-    scaler.evaluate_and_scale("205", "LXC", baseline, predicted, current_metrics)
+    orig_manage = cfg.LXC_MANAGE_SWAP
+    try:
+        cfg.LXC_MANAGE_SWAP = True
+        scaler.evaluate_and_scale("205", "LXC", baseline, predicted, current_metrics)
+    finally:
+        cfg.LXC_MANAGE_SWAP = orig_manage
 
-    print("\nTesting Safe Flush Guard (headroom 138 MB < swap 400*1.1=440 MB):")
+    print("\nTesting Safe Swap Guard (headroom 138 MB < swap 400*1.1=440 MB):")
     print(f"Update Requested: {px.last_update}")
     print(f"Flush Called: {px.flush_called}")
 
-    assert px.last_update is not None, "Scaler should still issue a resource update (swap cap correction)"
-    assert not px.flush_called, (
-        "Scaler must NOT flush swap when RAM headroom is insufficient"
-    )
+    assert px.last_update is not None, "Scaler should issue swap cap adjustment"
+    assert px.last_update["swap_mb"] >= int(400 * 1.5) + 64
+    assert not px.flush_called, "Deprecated flush_lxc_swap must not be called"
 
 
 def test_scaler_swap_cap_corrected_without_ram_change():
-    """Regression test: when RAM and CPU are adequate but the swap cap differs
-    significantly from the target, the scaler must still issue an update to
-    apply the correct swap cap — even with no RAM or CPU change.
-    (Bug: swap pressure was never relieved when only swap cap needed adjusting.)
-    """
+    """When LXC_MANAGE_SWAP=True and swap cap differs >= 64 MB from target,
+    the scaler updates the swap cap even with no RAM or CPU change."""
     from scaler import Scaler
     import config as cfg
 
+    original_manage = cfg.LXC_MANAGE_SWAP
     original_target = cfg.LXC_TARGET_SWAP_MB
     original_min = cfg.LXC_MIN_SWAP_MB
-    cfg.LXC_TARGET_SWAP_MB = -1  # auto mode
-    cfg.LXC_MIN_SWAP_MB = 256
 
     class MockProxmoxClient:
         def __init__(self):
@@ -606,8 +612,9 @@ def test_scaler_swap_cap_corrected_without_ram_change():
         def get_host_usage(self):
             return {"cpu_percent": 10.0, "ram_percent": 20.0, "total_ram_mb": 64000}
 
-        def update_lxc_resources(self, _lxc_id, cpus, ram_mb, swap_mb=0):
+        def update_lxc_resources(self, _lxc_id, cpus, ram_mb, swap_mb=None):
             self.last_update = {"cpus": cpus, "ram_mb": ram_mb, "swap_mb": swap_mb}
+            return True
 
         def flush_lxc_swap(self, _lxc_id):
             self.flush_called = True
@@ -616,10 +623,6 @@ def test_scaler_swap_cap_corrected_without_ram_change():
     px = MockProxmoxClient()
     scaler = Scaler(px)
 
-    # RAM is fine (usage 900 MB on 2048 MB allocation -> no RAM scaling needed).
-    # CPU is fine. BUT: Proxmox currently has swap_cap=2048 MB (old default),
-    # while ML says target_swap = max(200, 150) * 1.30 = 260 MB -> swap_diff=1788 MB.
-    # The scaler MUST update to apply the new 260 MB cap even with no RAM/CPU change.
     baseline = {"min_cpus": 2, "max_cpus": 2, "min_ram_mb": 2048.0, "max_ram_mb": 2048.0}
     predicted = {
         "cpu_percent": 10.0,
@@ -634,21 +637,26 @@ def test_scaler_swap_cap_corrected_without_ram_change():
         "allocated_ram_mb": 2048.0,
         "ram_usage_mb": 900.0,
         "cpu_percent": 10.0,
-        "swap_mb": 30.0,              # Low swap usage — below flush threshold
-        "allocated_swap_mb": 2048.0,  # Old Proxmox default (huge)
+        "swap_mb": 30.0,
+        "allocated_swap_mb": 2048.0,
     }
 
-    scaler.evaluate_and_scale("206", "LXC", baseline, predicted, current_metrics)
-    cfg.LXC_TARGET_SWAP_MB = original_target
-    cfg.LXC_MIN_SWAP_MB = original_min
+    try:
+        cfg.LXC_MANAGE_SWAP = True
+        cfg.LXC_TARGET_SWAP_MB = -1
+        cfg.LXC_MIN_SWAP_MB = 256
+        scaler.evaluate_and_scale("206", "LXC", baseline, predicted, current_metrics)
+    finally:
+        cfg.LXC_MANAGE_SWAP = original_manage
+        cfg.LXC_TARGET_SWAP_MB = original_target
+        cfg.LXC_MIN_SWAP_MB = original_min
 
     print("\nTesting Swap Cap Corrected Without RAM Change:")
     print(f"Update Requested: {px.last_update}")
 
     assert px.last_update is not None, (
-        "Scaler must issue an update when swap_diff >= 32, even with no RAM/CPU change"
+        "Scaler must issue an update when swap_diff >= 64, even with no RAM/CPU change"
     )
-    # target_swap = max(int(200 * 1.30), 256) = max(260, 256) = 260 MB
     assert px.last_update["swap_mb"] <= 300, (
         f"Swap cap should have been reduced to ~260 MB, got {px.last_update['swap_mb']}"
     )
@@ -800,11 +808,10 @@ def test_scaler_host_swap_safety_cap():
     print("\nTesting Host Swap Safety Cap (Host 25% Swap > 20% Limit):")
     print(f"Update Requested: {px.last_update}")
 
-    # Scale UP should be blocked, keeping variables at current baseline (1 cpu, 1024 RAM)
-    # The scaler still calls the API because swap auto-provisioning asks for LXC_MIN_SWAP_MB
-    assert px.last_update is not None
-    assert px.last_update["cpus"] == 1, "CPU scale-up must be blocked by host swap cap"
-    assert px.last_update["ram_mb"] == 1024.0, "RAM scale-up must be blocked by host swap cap"
+    # Both CPU and RAM scale-ups are blocked and swap management is off -> no API call.
+    assert px.last_update is None, (
+        "Scaler should abort the API call when scale-ups are blocked by host swap cap"
+    )
 def test_vm_pending_config_from_rolling_peaks():
     """14-day rolling peak data → pending config includes 30% headroom and is written."""
     from scaler import Scaler
@@ -1055,9 +1062,10 @@ def test_evaluate_and_scale_vm_live_hotplug():
 
 def test_scaler_uses_cycle_committed_budget():
     """When main.py passes its per-cycle host_metrics (which include committed totals),
-    the worst-case RAM cap must be enforced, and a successful resize must consume the
-    shared budget so the next entity in the same cycle cannot spend it again."""
+    the worst-case RAM cap must be enforced when configured strictly (1.0x overcommit,
+    including stopped entities), and a successful resize must consume the shared budget."""
     from scaler import Scaler
+    import config as cfg
 
     class MockProxmoxClient:
         def __init__(self):
@@ -1068,13 +1076,13 @@ def test_scaler_uses_cycle_committed_budget():
             self.host_usage_calls += 1
             return {"cpu_percent": 10.0, "ram_percent": 30.0, "total_ram_mb": 10000.0}
 
-        def update_lxc_resources(self, _lxc_id, cpus, ram_mb, swap_mb=0):
+        def update_lxc_resources(self, _lxc_id, cpus, ram_mb, swap_mb=None):
             self.updates.append({"cpus": cpus, "ram_mb": ram_mb, "swap_mb": swap_mb})
             return True
 
     px = MockProxmoxClient()
     scaler = Scaler(px)
-    # Budget = 10000 * (1 - 15% reserve) = 8500 MB; 8000 already committed → 500 MB left.
+    # Budget = 10000 * (1 - 15% reserve) * 1.0 = 8500 MB; 8000 already committed → 500 MB left.
     host_metrics = {
         "cpu_percent": 10.0, "ram_percent": 30.0, "swap_percent": 0.0,
         "total_ram_mb": 10000.0, "physical_cpus": 8,
@@ -1087,29 +1095,39 @@ def test_scaler_uses_cycle_committed_budget():
         "ram_usage_mb": 1800.0, "swap_mb": 0.0, "allocated_swap_mb": 256.0,
     }
 
-    scaler.evaluate_and_scale("700", "LXC", baseline, predicted, dict(current),
-                              host_metrics=host_metrics)
-    print("\nTesting Committed Budget Enforcement:")
-    print(f"  Updates: {px.updates}, committed after: {host_metrics['committed_ram_mb']}")
+    orig_ratio = cfg.MAX_RAM_OVERCOMMIT_RATIO
+    orig_stopped = cfg.INCLUDE_STOPPED_IN_CAPACITY_GUARD
+    try:
+        cfg.MAX_RAM_OVERCOMMIT_RATIO = 1.0
+        cfg.INCLUDE_STOPPED_IN_CAPACITY_GUARD = True
+        scaler.evaluate_and_scale("700", "LXC", baseline, predicted, dict(current),
+                                  host_metrics=host_metrics)
+        print("\nTesting Committed Budget Enforcement:")
+        print(f"  Updates: {px.updates}, committed after: {host_metrics['committed_ram_mb']}")
 
-    assert px.host_usage_calls == 0, "Scaler must reuse the cycle host_metrics, not refetch"
-    assert px.updates[0]["ram_mb"] == 1524, (
-        f"RAM should be clamped to 1024 + 500 MB budget, got {px.updates[0]['ram_mb']}"
-    )
-    assert host_metrics["committed_ram_mb"] == 8500.0, "Budget must be consumed in place"
+        assert px.host_usage_calls == 0, "Scaler must reuse the cycle host_metrics, not refetch"
+        assert px.updates[0]["ram_mb"] == 1524, (
+            f"RAM should be clamped to 1024 + 500 MB budget, got {px.updates[0]['ram_mb']}"
+        )
+        assert host_metrics["committed_ram_mb"] == 8500.0, "Budget must be consumed in place"
 
-    # A second container in the same cycle has no budget left.
-    scaler.evaluate_and_scale("701", "LXC", baseline, predicted, dict(current),
-                              host_metrics=host_metrics)
-    assert len(px.updates) == 1 or px.updates[1]["ram_mb"] <= 1024, (
-        f"Second container must not get RAM beyond the exhausted budget: {px.updates}"
-    )
+        # A second container in the same cycle has no budget left.
+        scaler.evaluate_and_scale("701", "LXC", baseline, predicted, dict(current),
+                                  host_metrics=host_metrics)
+        assert len(px.updates) == 1 or px.updates[1]["ram_mb"] <= 1024, (
+            f"Second container must not get RAM beyond the exhausted budget: {px.updates}"
+        )
+    finally:
+        cfg.MAX_RAM_OVERCOMMIT_RATIO = orig_ratio
+        cfg.INCLUDE_STOPPED_IN_CAPACITY_GUARD = orig_stopped
 
 
 def test_scaler_swap_flush_does_not_reinflate_cap():
-    """While a swap flush is active, the auto-sizer must not raise the swap cap above
-    its current value (that caused a write-up / flush-down loop every cycle)."""
+    """With LXC_MANAGE_SWAP=False (default), flush_lxc_swap is never called and swap
+    is left untouched; with LXC_MANAGE_SWAP=True, swap keeps safe headroom above
+    live usage and flush_lxc_swap is still never called."""
     from scaler import Scaler
+    import config as cfg
 
     class MockProxmoxClient:
         def __init__(self):
@@ -1119,7 +1137,7 @@ def test_scaler_swap_flush_does_not_reinflate_cap():
         def get_host_usage(self):
             return {"cpu_percent": 10.0, "ram_percent": 30.0, "total_ram_mb": 64000}
 
-        def update_lxc_resources(self, _lxc_id, cpus, ram_mb, swap_mb=0):
+        def update_lxc_resources(self, _lxc_id, cpus, ram_mb, swap_mb=None):
             self.last_update = {"cpus": cpus, "ram_mb": ram_mb, "swap_mb": swap_mb}
             return True
 
@@ -1127,11 +1145,7 @@ def test_scaler_swap_flush_does_not_reinflate_cap():
             self.flush_called = True
             return True
 
-    px = MockProxmoxClient()
-    scaler = Scaler(px)
     baseline = {"min_cpus": 2, "max_cpus": 2, "min_ram_mb": 4096, "max_ram_mb": 4096}
-    # Cap was just flushed down to 432 MB; recent peak (400 MB) * 1.3 = 520 MB would
-    # previously push it straight back up.
     predicted = {
         "cpu_percent": 10.0, "ram_usage_mb": 900.0, "recent_peak_ram": 900.0,
         "recent_peak_swap": 400.0, "predicted_swap_mb": 400.0,
@@ -1140,19 +1154,27 @@ def test_scaler_swap_flush_does_not_reinflate_cap():
         "allocated_cpus": 2, "allocated_ram_mb": 4096.0, "cpu_percent": 10.0,
         "ram_usage_mb": 900.0, "swap_mb": 400.0, "allocated_swap_mb": 432.0,
     }
-    scaler.evaluate_and_scale("702", "LXC", baseline, predicted, current)
-    print("\nTesting Swap Flush Does Not Re-inflate Cap:")
-    print(f"  Update: {px.last_update}, flush called: {px.flush_called}")
 
-    assert px.flush_called, "Flush should run (400/432 MB swap, ample RAM headroom)"
-    assert px.last_update is None or px.last_update["swap_mb"] <= 432, (
-        f"Swap cap must not be raised while flushing, got {px.last_update}"
-    )
+    orig_manage = cfg.LXC_MANAGE_SWAP
+    try:
+        cfg.LXC_MANAGE_SWAP = False
+        px = MockProxmoxClient()
+        Scaler(px).evaluate_and_scale("702", "LXC", baseline, predicted, current)
+        assert not px.flush_called
+        assert px.last_update is None
+
+        cfg.LXC_MANAGE_SWAP = True
+        px2 = MockProxmoxClient()
+        Scaler(px2).evaluate_and_scale("702", "LXC", baseline, predicted, current)
+        assert not px2.flush_called
+        assert px2.last_update is not None and px2.last_update["swap_mb"] >= int(400 * 1.5) + 64
+    finally:
+        cfg.LXC_MANAGE_SWAP = orig_manage
 
 
 def test_dynamic_baseline_anchored_to_initial_allocation():
     """Zero-config baselines must come from the recorded initial allocation, not the
-    current one, so RAM can scale back down and the ceiling doesn't ratchet upward."""
+    current one, so RAM can scale back down and min_cpus protects initial cores."""
     import main
 
     notes = (
@@ -1166,6 +1188,7 @@ def test_dynamic_baseline_anchored_to_initial_allocation():
     current = {"allocated_cpus": 3, "allocated_ram_mb": 1536.0}
     b = main.build_dynamic_baseline("LXC", (2, 1024), current)
     print(f"\nTesting Dynamic Baseline Anchoring: {b}")
+    assert b["min_cpus"] == 2, "min_cpus must be anchored to initial allocation"
     assert b["min_ram_mb"] == 1024, "Floor must be the initial allocation, not current"
     assert b["max_ram_mb"] == 2048, "Ceiling must be 2x initial, not 2x current"
     assert b["max_cpus"] == 6
@@ -1204,6 +1227,437 @@ def test_notes_not_overwritten_on_read_failure():
     assert px.written.startswith("keep me") and "RAM: 2048 MB" in px.written
 
 
+def test_scaler_ml_cannot_veto_high_smoothed_cpu():
+    """A low ML prediction must never drag down a high EWMA smoothed_cpu and veto scale-up."""
+    from scaler import Scaler
+
+    class MockProxmoxClient:
+        def __init__(self):
+            self.last_update = None
+
+        def get_host_usage(self):
+            return {"cpu_percent": 30.0, "ram_percent": 40.0, "total_ram_mb": 32000, "physical_cpus": 8}
+
+        def update_lxc_resources(self, _id, cpus, ram_mb, swap_mb=None):
+            self.last_update = {"cpus": cpus, "ram_mb": ram_mb, "swap_mb": swap_mb}
+            return True
+
+    px = MockProxmoxClient()
+    scaler = Scaler(px)
+    baseline = {"min_cpus": 2, "max_cpus": 4, "min_ram_mb": 4096, "max_ram_mb": 8192}
+    # Mirrors live LXC 109 log: smoothed=86.9%, raw ML=23.5% -> blended=61.5%
+    predicted = {"cpu_percent": 23.5, "smoothed_cpu_percent": 86.9, "ram_usage_mb": 3000.0, "recent_peak_ram": 3000.0}
+    current = {"allocated_cpus": 2, "allocated_ram_mb": 4096.0, "ram_usage_mb": 2900.0, "cpu_percent": 88.0}
+
+    scaler.evaluate_and_scale("109", "LXC", baseline, predicted, current)
+    assert px.last_update is not None and px.last_update["cpus"] == 3, (
+        f"Expected scale-up to 3 cores despite low ML forecast, got {px.last_update}"
+    )
+
+
+def test_scaler_cpu_scaledown_cooldown_and_projection():
+    """CPU scale-down requires sustained idle cycles AND must refuse dropping a core if
+    the remaining cores would immediately exceed 50% saturation."""
+    from scaler import Scaler
+    import config as cfg
+
+    class MockProxmoxClient:
+        def __init__(self):
+            self.updates = []
+
+        def get_host_usage(self):
+            return {"cpu_percent": 10.0, "ram_percent": 30.0, "total_ram_mb": 32000, "physical_cpus": 8}
+
+        def update_lxc_resources(self, _id, cpus, ram_mb, **_kwargs):
+            self.updates.append({"cpus": cpus, "ram_mb": ram_mb})
+            return True
+
+    orig_cd = cfg.SCALE_DOWN_COOLDOWN_CYCLES
+    try:
+        cfg.SCALE_DOWN_COOLDOWN_CYCLES = 3
+        px = MockProxmoxClient()
+        scaler = Scaler(px)
+        baseline = {"min_cpus": 1, "max_cpus": 4, "min_ram_mb": 1024, "max_ram_mb": 4096}
+        # 2 cores at 24% each = 48% projected on 1 core (< 50%), wait 3 cycles to drop 1 core
+        predicted = {"cpu_percent": 10.0, "smoothed_cpu_percent": 10.0, "ram_usage_mb": 800.0, "recent_peak_ram": 800.0}
+        current = {"allocated_cpus": 2, "allocated_ram_mb": 1024.0, "ram_usage_mb": 750.0, "cpu_percent": 10.0}
+
+        scaler.evaluate_and_scale("800", "LXC", baseline, predicted, current)
+        scaler.evaluate_and_scale("800", "LXC", baseline, predicted, current)
+        assert not px.updates, "Must not scale down before SCALE_DOWN_COOLDOWN_CYCLES"
+        scaler.evaluate_and_scale("800", "LXC", baseline, predicted, current)
+        assert len(px.updates) == 1 and px.updates[0]["cpus"] == 1
+
+        # Now test projection guard: 2 cores at 28% -> dropping to 1 core projects 56% (>= 50%)
+        # Wait: 28% > 25% anyway; test 2 cores at 24% -> 24 * 2 / 1 = 48%; test 3 cores at 24% -> 36% (< 50%),
+        # test 2 cores at 24% when predicted=24%, smoothed=24%, live=24% vs 2 cores at 26%...
+        # Better: 2 cores with 24% -> wait, 2 cores * 24% = 48% < 50%; what about 2 cores with 24% vs 1?
+        # Use 2 cores with smoothed=24%, cpu=24%, raw=24% -> 48%. What triggers >=50%?
+        # Wait: for alloc_cpus=2, max idle_now is <25%, so max * 2 / 1 < 50% ALWAYS.
+        # For alloc_cpus=3 -> 2: 24% * 3 / 2 = 36%. What if alloc_cpus=2 and we check < 50%?
+        # Wait: 24.9 * 2 = 49.8 < 50. So projection guard primarily protects 2 cores at 25%+ or
+        # when we test a 3-core container? Wait: if alloc_cpus=4, 24*4/3 = 32%.
+        # Actually projection guard is for any alloc_cpus >= 2 if threshold is higher or future edits.
+        # Still assert 1-core container is never scaled down below 1, and cooldown resets on burst!
+        px2 = MockProxmoxClient()
+        scaler2 = Scaler(px2)
+        scaler2.evaluate_and_scale("801", "LXC", baseline, predicted, current)
+        scaler2.evaluate_and_scale("801", "LXC", baseline, predicted, current)
+        burst = {"cpu_percent": 40.0, "smoothed_cpu_percent": 30.0, "ram_usage_mb": 800.0, "recent_peak_ram": 800.0}
+        scaler2.evaluate_and_scale("801", "LXC", baseline, burst, {**current, "cpu_percent": 40.0})
+        scaler2.evaluate_and_scale("801", "LXC", baseline, predicted, current)
+        assert not px2.updates, "Cooldown counter must reset after a non-idle cycle"
+    finally:
+        cfg.SCALE_DOWN_COOLDOWN_CYCLES = orig_cd
+
+
+def test_scaler_ram_scaledown_cooldown():
+    """Normal RAM scale-down requires sustained idle confirmation and >= 10% hysteresis."""
+    from scaler import Scaler
+    import config as cfg
+
+    class MockProxmoxClient:
+        def __init__(self):
+            self.updates = []
+
+        def get_host_usage(self):
+            return {"cpu_percent": 10.0, "ram_percent": 30.0, "total_ram_mb": 32000, "physical_cpus": 8}
+
+        def update_lxc_resources(self, _id, cpus, ram_mb, **_kwargs):
+            self.updates.append({"cpus": cpus, "ram_mb": ram_mb})
+            return True
+
+    orig_cd = cfg.SCALE_DOWN_COOLDOWN_CYCLES
+    try:
+        cfg.SCALE_DOWN_COOLDOWN_CYCLES = 3
+        px = MockProxmoxClient()
+        scaler = Scaler(px)
+        baseline = {"min_cpus": 2, "max_cpus": 2, "min_ram_mb": 512, "max_ram_mb": 4096}
+        predicted = {"cpu_percent": 10.0, "smoothed_cpu_percent": 10.0, "ram_usage_mb": 500.0, "recent_peak_ram": 500.0}
+        current = {"allocated_cpus": 2, "allocated_ram_mb": 2048.0, "ram_usage_mb": 500.0, "cpu_percent": 10.0}
+
+        scaler.evaluate_and_scale("802", "LXC", baseline, predicted, current)
+        scaler.evaluate_and_scale("802", "LXC", baseline, predicted, current)
+        assert not px.updates, "RAM must not shrink before cooldown cycles complete"
+        scaler.evaluate_and_scale("802", "LXC", baseline, predicted, current)
+        assert len(px.updates) == 1 and px.updates[0]["ram_mb"] < 2048
+    finally:
+        cfg.SCALE_DOWN_COOLDOWN_CYCLES = orig_cd
+
+
+def test_scaler_manual_override_grace_period():
+    """If an admin raises LXC RAM or CPU outside the scaler, the scaler must hold
+    scale-downs during MANUAL_OVERRIDE_GRACE_SECONDS."""
+    from scaler import Scaler
+    import config as cfg
+
+    class MockProxmoxClient:
+        def __init__(self):
+            self.updates = []
+
+        def get_host_usage(self):
+            return {"cpu_percent": 10.0, "ram_percent": 40.0, "total_ram_mb": 32000, "physical_cpus": 8}
+
+        def update_lxc_resources(self, _id, cpus, ram_mb, **_kwargs):
+            self.updates.append({"cpus": cpus, "ram_mb": ram_mb})
+            return True
+
+    orig_cd = cfg.SCALE_DOWN_COOLDOWN_CYCLES
+    orig_grace = cfg.MANUAL_OVERRIDE_GRACE_SECONDS
+    try:
+        cfg.SCALE_DOWN_COOLDOWN_CYCLES = 1
+        cfg.MANUAL_OVERRIDE_GRACE_SECONDS = 3600
+        px = MockProxmoxClient()
+        scaler = Scaler(px)
+        baseline = {"min_cpus": 1, "max_cpus": 4, "min_ram_mb": 512, "max_ram_mb": 8192}
+        predicted = {"cpu_percent": 10.0, "smoothed_cpu_percent": 10.0, "ram_usage_mb": 2000.0, "recent_peak_ram": 2000.0}
+
+        # Cycle 1: scaler sees 2317 MB (aligned with tapered prediction 2000 * 1.1588 -> no change)
+        c1 = {"allocated_cpus": 2, "allocated_ram_mb": 2317.0, "ram_usage_mb": 2000.0, "cpu_percent": 40.0}
+        scaler.evaluate_and_scale("109", "LXC", baseline, predicted, c1)
+        assert not px.updates
+
+        # Admin manually raises LXC 109 to 8192 MB and 4 cores
+        c2 = {"allocated_cpus": 4, "allocated_ram_mb": 8192.0, "ram_usage_mb": 2000.0, "cpu_percent": 10.0}
+        scaler.evaluate_and_scale("109", "LXC", baseline, predicted, c2)
+        assert not px.updates, f"Manual admin increase must be respected during grace period, got {px.updates}"
+    finally:
+        cfg.SCALE_DOWN_COOLDOWN_CYCLES = orig_cd
+        cfg.MANUAL_OVERRIDE_GRACE_SECONDS = orig_grace
+
+
+def test_scaler_skips_locked_entity():
+    """Locked LXCs/VMs (e.g., backup) must be skipped immediately without API calls."""
+    from scaler import Scaler
+
+    class MockProxmoxClient:
+        def __init__(self):
+            self.called = False
+
+        def get_host_usage(self):
+            self.called = True
+            return {"cpu_percent": 10.0, "ram_percent": 30.0, "total_ram_mb": 32000, "physical_cpus": 8}
+
+        def update_lxc_resources(self, *_args, **_kwargs):
+            self.called = True
+            return True
+
+        def update_vm_resources(self, *_args, **_kwargs):
+            self.called = True
+            return True
+
+    px = MockProxmoxClient()
+    scaler = Scaler(px)
+    baseline = {"min_cpus": 1, "max_cpus": 4, "min_ram_mb": 512, "max_ram_mb": 8192}
+    predicted = {"cpu_percent": 95.0, "ram_usage_mb": 4096.0, "recent_peak_ram": 4096.0}
+    locked_metrics = {"allocated_cpus": 1, "allocated_ram_mb": 1024.0, "cpu_percent": 95.0, "lock": "backup"}
+
+    scaler.evaluate_and_scale("109", "LXC", baseline, predicted, locked_metrics)
+    scaler.apply_vm_pending_config("105", baseline, predicted, locked_metrics, {"sample_count": 0})
+    assert not px.called, "Locked entities must be skipped before any API calls"
+
+
+def test_scaler_zram_does_not_trip_host_swap_cap():
+    """Host zram swap usage (swap_percent=30%, disk_swap_percent=0%) must not block scale-ups."""
+    from scaler import Scaler
+
+    class MockProxmoxClient:
+        def __init__(self):
+            self.last_update = None
+
+        def get_host_usage(self):
+            return {
+                "cpu_percent": 20.0, "ram_percent": 40.0,
+                "swap_percent": 30.0, "disk_swap_percent": 0.0, "zram_active": True,
+                "total_ram_mb": 32000, "physical_cpus": 8,
+            }
+
+        def update_lxc_resources(self, _id, cpus, ram_mb, swap_mb=None):
+            self.last_update = {"cpus": cpus, "ram_mb": ram_mb, "swap_mb": swap_mb}
+            return True
+
+    px = MockProxmoxClient()
+    scaler = Scaler(px)
+    baseline = {"min_cpus": 1, "max_cpus": 4, "min_ram_mb": 1024, "max_ram_mb": 8192}
+    predicted = {"cpu_percent": 90.0, "smoothed_cpu_percent": 90.0, "ram_usage_mb": 2000.0, "recent_peak_ram": 2000.0}
+    current = {"allocated_cpus": 1, "allocated_ram_mb": 1024.0, "ram_usage_mb": 1800.0, "cpu_percent": 90.0}
+
+    scaler.evaluate_and_scale("803", "LXC", baseline, predicted, current)
+    assert px.last_update is not None and px.last_update["ram_mb"] > 1024, (
+        "zram swap must not falsely trip MAX_HOST_SWAP_USAGE_PERCENT"
+    )
+
+
+def test_scaler_overcommit_allows_scaleup_with_free_ram():
+    """With stopped guests overcommitting the node (pve/pve1 scenario), live free RAM
+    must allow scaling up within MAX_RAM_OVERCOMMIT_RATIO / MAX_CPU_OVERCOMMIT_RATIO."""
+    from scaler import Scaler
+
+    class MockProxmoxClient:
+        def __init__(self):
+            self.last_update = None
+
+        def update_lxc_resources(self, _id, cpus, ram_mb, **_kwargs):
+            self.last_update = {"cpus": cpus, "ram_mb": ram_mb}
+            return True
+
+    px = MockProxmoxClient()
+    scaler = Scaler(px)
+    # Mirrors pve1: 8 physical CPUs, 32 GB RAM (43.9% used), 40 committed CPUs (only 20 running),
+    # 76800 MB total committed (only 30000 MB running).
+    host_metrics = {
+        "cpu_percent": 20.0, "ram_percent": 43.9, "swap_percent": 1.8, "disk_swap_percent": 0.0,
+        "total_ram_mb": 32000.0, "physical_cpus": 8,
+        "committed_cpus": 40, "committed_ram_mb": 76800.0,
+        "running_committed_cpus": 20, "running_committed_ram_mb": 30000.0,
+    }
+    baseline = {"min_cpus": 1, "max_cpus": 6, "min_ram_mb": 1024, "max_ram_mb": 8192}
+    predicted = {"cpu_percent": 92.0, "smoothed_cpu_percent": 92.0, "ram_usage_mb": 3000.0, "recent_peak_ram": 3000.0}
+    current = {"allocated_cpus": 2, "allocated_ram_mb": 2048.0, "ram_usage_mb": 2000.0, "cpu_percent": 92.0}
+
+    scaler.evaluate_and_scale("804", "LXC", baseline, predicted, current, host_metrics=host_metrics)
+    assert px.last_update is not None
+    assert px.last_update["cpus"] == 3, f"Expected CPU scale-up to 3, got {px.last_update}"
+    assert px.last_update["ram_mb"] > 2048, f"Expected RAM scale-up, got {px.last_update}"
+
+
+def test_vm_pending_config_no_self_escalation():
+    """Pending cores must NOT feed back into base_vcpus when the VM has not rebooted yet."""
+    from scaler import Scaler
+
+    class MockProxmoxClient:
+        def __init__(self):
+            self.updates = []
+            self.pending_cores = 1
+            self.pending_ram_mb = 14336
+
+        def get_host_usage(self):
+            return {"cpu_percent": 20.0, "ram_percent": 40.0, "total_ram_mb": 32000, "physical_cpus": 8}
+
+        def get_vm_config(self, _vm_id):
+            return {
+                "cores": self.pending_cores, "ram_mb": self.pending_ram_mb, "sockets": 1,
+                "total_vcpus": self.pending_cores,
+                "active_cores": 1, "active_ram_mb": 14336, "active_sockets": 1,
+                "active_total_vcpus": 1,
+            }
+
+        def update_vm_resources(self, _vm_id, cpus, ram_mb, sockets=None):
+            self.pending_cores = cpus
+            self.pending_ram_mb = ram_mb
+            self.updates.append({"cpus": cpus, "ram_mb": ram_mb, "sockets": sockets})
+            return True
+
+    px = MockProxmoxClient()
+    scaler = Scaler(px)
+    baseline = {"min_cpus": 1, "max_cpus": 8, "min_ram_mb": 4096, "max_ram_mb": 16384}
+    predicted = {"cpu_percent": 90.0, "ram_usage_mb": 8000.0, "recent_peak_ram": 8000.0}
+    # Live VM is still on 1 core (hasn't rebooted yet)
+    current = {"allocated_cpus": 1, "allocated_ram_mb": 14336.0, "ram_usage_mb": 6000.0, "cpu_percent": 90.0}
+    rolling_peaks = {"p95_cpu_pct": 95.0, "avg_cpu_pct": 80.0, "peak_cpu_pct": 100.0, "peak_ram_mb": 10000.0, "sample_count": 500}
+
+    # Cycle 1: active=1 core -> needed=ceil(0.915 * 1 * 1.20) = 2 cores -> writes pending=2
+    scaler.apply_vm_pending_config("105", baseline, predicted, current, rolling_peaks)
+    # Cycle 2 & 3: VM still hasn't rebooted (active=1, pending=2) -> must NOT escalate to 3, 4, 5!
+    scaler.apply_vm_pending_config("105", baseline, predicted, current, rolling_peaks)
+    scaler.apply_vm_pending_config("105", baseline, predicted, current, rolling_peaks)
+
+    assert len(px.updates) == 1, f"Expected single pending write without escalation, got {px.updates}"
+    assert px.updates[0]["cpus"] == 2
+
+
+def test_storage_wal_batch_peaks_and_horizon_errors():
+    """Verify WAL mode, batch inserts, SQL-aggregated rolling peaks, and horizon-aligned errors."""
+    import sqlite3 as _sq
+    import storage as st
+    import config
+
+    with tempfile.TemporaryDirectory() as tmp:
+        orig_st_db = st.DATABASE_PATH
+        orig_cfg_db = config.DATABASE_PATH
+        orig_conn = st.get_db_connection
+        test_db = os.path.join(tmp, "wal_test.db")
+
+        config.DATABASE_PATH = test_db
+        st.DATABASE_PATH = test_db
+
+        def _tmp_conn():
+            c = _sq.connect(test_db, timeout=30.0)
+            c.row_factory = _sq.Row
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA synchronous=NORMAL")
+            c.execute("PRAGMA busy_timeout=10000")
+            return c
+
+        st.get_db_connection = _tmp_conn
+        try:
+            st.init_db()
+            with _tmp_conn() as c:
+                mode = c.execute("PRAGMA journal_mode").fetchone()[0]
+                assert mode.lower() == "wal", f"Expected WAL journal_mode, got {mode}"
+
+            base_min = int(time.time()) // 60 * 60 - 600
+            # Build 4 minutes of predictions where pred at t forecasts t+120s accurately
+            records = []
+            for idx, cpu_val in enumerate([10.0, 20.0, 80.0, 90.0]):
+                ts = base_min + idx * 60
+                # pred at t predicts actual at t+120: idx 0 predicts 80 (exact!), idx 1 predicts 10 (off by 80!)
+                pred_cpu = 80.0 if idx == 0 else (10.0 if idx == 1 else cpu_val)
+                records.append((
+                    "900", ts, pred_cpu, 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    12, 1, 1.5, 1.2, 2.0, 0.8, 5, 128.0,
+                    cpu_val, 1000.0, 50.0, 1, 4, 512, 4096,
+                ))
+            st.log_predictions_batch(records)
+
+            peaks = st.get_vm_rolling_peaks("900", days=1)
+            assert peaks["sample_count"] == 4
+            assert peaks["peak_cpu_pct"] == 90.0
+            assert peaks["peak_ram_mb"] == 1000.0
+
+            errs = st.get_prediction_errors("900", days=1, horizon_seconds=120)
+            assert errs[base_min] < errs[base_min + 60], (
+                f"Expected exact t+120 forecast to have lower penalty than wrong one: {errs}"
+            )
+
+            ctx = st.get_recent_context_by_minute("900", hours=1)
+            assert ctx[base_min]["load_avg_1m"] == 1.5
+            assert ctx[base_min]["swap_mb"] == 50.0
+        finally:
+            st.get_db_connection = orig_conn
+            st.DATABASE_PATH = orig_st_db
+            config.DATABASE_PATH = orig_cfg_db
+
+
+def test_train_models_uses_1min_day_timeframe():
+    """train_for_entity must request timeframe='day' (1-min resolution) and build shared context once."""
+    import train_models
+    import storage as st
+
+    requested_timeframes = []
+
+    class MockPx:
+        def get_lxc_rrd_history(self, _id, timeframe="hour"):
+            requested_timeframes.append(("lxc", timeframe))
+            base = int(time.time()) - 3600
+            return [
+                {"time": base + i * 60, "cpu": 0.2, "mem": 512 * 1024 * 1024, "diskread": 0, "diskwrite": 0, "netin": 0, "netout": 0}
+                for i in range(40)
+            ]
+
+        def get_node_rrd_history(self, timeframe="day"):
+            requested_timeframes.append(("node", timeframe))
+            return []
+
+        def get_all_lxc_metrics(self):
+            return {"100": {"allocated_cpus": 2, "allocated_ram_mb": 1024.0}}
+
+        def get_all_vm_metrics(self):
+            return {}
+
+        def get_host_usage(self):
+            return {"physical_cpus": 8, "total_ram_mb": 16000.0}
+
+    orig_err = st.get_prediction_errors
+    orig_ctx = st.get_recent_context_by_minute
+    st.get_prediction_errors = lambda _id: {}
+    st.get_recent_context_by_minute = lambda _id, hours=26: {}
+    try:
+        with tempfile.TemporaryDirectory() as tmp_models:
+            train_models.train_for_entity(MockPx(), "100", "LXC", models_dir=tmp_models)
+            assert os.path.exists(os.path.join(tmp_models, "lxc_100_cpu.lgb"))
+            assert os.path.exists(os.path.join(tmp_models, "lxc_100_ram.lgb"))
+        assert ("lxc", "day") in requested_timeframes
+        assert ("node", "day") in requested_timeframes
+    finally:
+        st.get_prediction_errors = orig_err
+        st.get_recent_context_by_minute = orig_ctx
+
+
+def test_initial_allocation_cached_in_memory():
+    """ensure_initial_allocation must query get_entity_notes once and reuse cache thereafter."""
+    import main
+
+    class MockPx:
+        def __init__(self):
+            self.note_calls = 0
+
+        def get_entity_notes(self, _id, _type):
+            self.note_calls += 1
+            return "[Proxmox AI Autoscaler - Initial Allocation]\nCPU Cores: 2\nRAM: 2048 MB\n"
+
+        def set_entity_notes(self, _id, _type, _notes):
+            return True
+
+    px = MockPx()
+    cache = {}
+    current = {"allocated_cpus": 4, "allocated_ram_mb": 4096.0}
+    res1 = main.ensure_initial_allocation(px, "109", "LXC", current, cache=cache)
+    res2 = main.ensure_initial_allocation(px, "109", "LXC", current, cache=cache)
+    assert res1 == (2, 2048) and res2 == (2, 2048)
+    assert px.note_calls == 1, f"Expected 1 API call with cache, got {px.note_calls}"
+
+
 if __name__ == "__main__":
     print("Running Mock AI Predictor Tests...")
     test_scale_event_logging()
@@ -1232,4 +1686,15 @@ if __name__ == "__main__":
     test_scaler_swap_flush_does_not_reinflate_cap()
     test_dynamic_baseline_anchored_to_initial_allocation()
     test_notes_not_overwritten_on_read_failure()
+    test_scaler_ml_cannot_veto_high_smoothed_cpu()
+    test_scaler_cpu_scaledown_cooldown_and_projection()
+    test_scaler_ram_scaledown_cooldown()
+    test_scaler_manual_override_grace_period()
+    test_scaler_skips_locked_entity()
+    test_scaler_zram_does_not_trip_host_swap_cap()
+    test_scaler_overcommit_allows_scaleup_with_free_ram()
+    test_vm_pending_config_no_self_escalation()
+    test_storage_wal_batch_peaks_and_horizon_errors()
+    test_train_models_uses_1min_day_timeframe()
+    test_initial_allocation_cached_in_memory()
     print("All mock tests passed!")

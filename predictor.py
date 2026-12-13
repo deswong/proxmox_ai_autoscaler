@@ -4,6 +4,7 @@ import numpy as np
 import logging
 import os
 from typing import List, Optional
+from config import LGB_INFERENCE_THREADS
 
 logger = logging.getLogger("predictor")
 
@@ -48,6 +49,14 @@ class Predictor:
         except Exception as e:
             logger.error(f"Failed to load LightGBM model from {model_path}: {e}")
             return None
+
+    @staticmethod
+    def _predict_scalar(model, X) -> float:
+        """Runs LightGBM inference capped at LGB_INFERENCE_THREADS."""
+        try:
+            return max(0.0, float(model.predict(X, num_threads=LGB_INFERENCE_THREADS)[0]))
+        except TypeError:
+            return max(0.0, float(model.predict(X)[0]))
 
     @staticmethod
     def _build_context_features(metrics: list, host_context: dict) -> list:
@@ -162,6 +171,14 @@ class Predictor:
         # Simple mean of the window — useful as a steady-state baseline
         recent_avg_cpu = float(sum(m.get("cpu", 0.0) * 100 for m in metrics) / len(metrics))
 
+        # Proxmox 9 PSI telemetry (when exposed by RRD)
+        recent_cpu_psi_some = float(
+            max((m.get("pressurecpusome") or 0.0) for m in metrics[-5:])
+        )
+        recent_mem_psi_some = float(
+            max((m.get("pressurememorysome") or 0.0) for m in metrics[-5:])
+        )
+
         del rrd_data
         del valid_metrics
 
@@ -185,6 +202,8 @@ class Predictor:
                 "recent_peak_net_out": highest_recent_net_out,
                 "smoothed_cpu_percent": smoothed_cpu_percent,
                 "recent_avg_cpu": recent_avg_cpu,
+                "recent_cpu_psi_some": recent_cpu_psi_some,
+                "recent_mem_psi_some": recent_mem_psi_some,
             }
 
         prefix = entity_type.lower()
@@ -215,15 +234,15 @@ class Predictor:
                 model_ram = self._get_model(ram_model_path)
 
                 if model_cpu and model_ram:
-                    pred_cpu = max(0.0, float(model_cpu.predict(X)[0]))
-                    pred_ram = max(0.0, float(model_ram.predict(X)[0]))
+                    pred_cpu = self._predict_scalar(model_cpu, X)
+                    pred_ram = self._predict_scalar(model_ram, X)
 
                     swap_model_path = os.path.join(
                         self.models_dir, f"{prefix}_{entity_id}_swap.lgb"
                     )
                     model_swap = self._get_model(swap_model_path)
                     if model_swap:
-                        pred_swap = max(0.0, float(model_swap.predict(X)[0]))
+                        pred_swap = self._predict_scalar(model_swap, X)
 
             except Exception as e:
                 logger.error(
@@ -250,4 +269,6 @@ class Predictor:
             "recent_peak_net_out": highest_recent_net_out,
             "smoothed_cpu_percent": smoothed_cpu_percent,
             "recent_avg_cpu": recent_avg_cpu,
+            "recent_cpu_psi_some": recent_cpu_psi_some,
+            "recent_mem_psi_some": recent_mem_psi_some,
         }

@@ -74,6 +74,32 @@ HOST_RAM_RESERVE_PERCENT = min(
     float(os.getenv("HOST_RAM_RESERVE_PERCENT", 15.0)), 50.0
 )
 
+# Overcommit & capacity guard settings
+MAX_CPU_OVERCOMMIT_RATIO = float(os.getenv("MAX_CPU_OVERCOMMIT_RATIO", 4.0))
+MAX_RAM_OVERCOMMIT_RATIO = float(os.getenv("MAX_RAM_OVERCOMMIT_RATIO", 1.5))
+INCLUDE_STOPPED_IN_CAPACITY_GUARD = os.getenv(
+    "INCLUDE_STOPPED_IN_CAPACITY_GUARD", "false"
+).lower() in ("1", "true", "yes")
+
+# Scaling stability & cadence
+SCALE_DOWN_COOLDOWN_CYCLES = int(os.getenv("SCALE_DOWN_COOLDOWN_CYCLES", 15))
+MANUAL_OVERRIDE_GRACE_SECONDS = int(os.getenv("MANUAL_OVERRIDE_GRACE_SECONDS", 3600))
+VM_PENDING_CHECK_INTERVAL_CYCLES = int(
+    os.getenv("VM_PENDING_CHECK_INTERVAL_CYCLES", 30)
+)
+
+# Opt-in LXC swap cap management (default off: Proxmox LXC RRD lacks swap telemetry,
+# and tightening cgroup v2 memory.swap.max cannot force swap pages back into RAM).
+LXC_MANAGE_SWAP = os.getenv("LXC_MANAGE_SWAP", "false").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
+# LightGBM thread caps (avoid waking all host threads during inference / 3 AM backups)
+LGB_INFERENCE_THREADS = int(os.getenv("LGB_INFERENCE_THREADS", 1))
+LGB_TRAIN_THREADS = int(os.getenv("LGB_TRAIN_THREADS", 2))
+
 # Flush active swap inside an LXC when its swap usage exceeds this
 # percentage of its current swap cap. Only flushes when RAM headroom
 # is sufficient to safely absorb the pages back.

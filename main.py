@@ -7,6 +7,7 @@ from config import (
     POLL_INTERVAL_SECONDS,
     EXCLUDED_LXCS,
     EXCLUDED_VMS,
+    VM_PENDING_CHECK_INTERVAL_CYCLES,
     setup_file_logging,
 )
 import storage
@@ -44,13 +45,19 @@ def parse_initial_allocation(notes: str):
     return int(match.group(1)), int(match.group(2))
 
 
-def ensure_initial_allocation(px_client, entity_id, entity_type, current_metrics):
+def ensure_initial_allocation(
+    px_client, entity_id, entity_type, current_metrics, cache=None
+):
     """
     Returns the entity's original (cpus, ram_mb) allocation, recording it into
-    the Proxmox Notes on first detection. Falls back to the current allocation
-    if the notes cannot be read (and never writes in that case, so existing
-    user notes are not clobbered by a transient API failure).
+    the Proxmox Notes on first detection. Uses an optional in-memory cache to
+    avoid re-fetching entity config every 60s, and never writes notes after a
+    failed read.
     """
+    cache_key = (entity_type, str(entity_id))
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+
     current = (
         int(current_metrics["allocated_cpus"]),
         int(current_metrics["allocated_ram_mb"]),
@@ -62,10 +69,14 @@ def ensure_initial_allocation(px_client, entity_id, entity_type, current_metrics
 
     initial = parse_initial_allocation(notes)
     if initial is not None:
+        if cache is not None:
+            cache[cache_key] = initial
         return initial
 
     if INITIAL_ALLOCATION_MARKER in notes:
         # Marker present but unparseable (hand-edited) — don't append a second one.
+        if cache is not None:
+            cache[cache_key] = current
         return current
 
     logger.info(
@@ -77,20 +88,17 @@ def ensure_initial_allocation(px_client, entity_id, entity_type, current_metrics
         f"RAM: {current[1]} MB\n"
     )
     px_client.set_entity_notes(entity_id, entity_type, notes + initial_allocation_stamp)
+    if cache is not None:
+        cache[cache_key] = current
     return current
 
 
 def build_dynamic_baseline(entity_type, initial, current_metrics):
     """
     Zero-config baseline anchored to the entity's ORIGINAL allocation.
-
-    Previously this was derived from the *current* allocation every cycle, so
-    min_ram_mb == current RAM (RAM could never shrink, and host-pressure
-    reclaim was a no-op) and max_ram_mb == 2 × current RAM (the ceiling doubled
-    after every scale-up). Anchoring to the recorded initial allocation stops
-    that ratchet. The max bounds never drop below the current allocation so an
-    entity that already grew past them is not forcibly shrunk below its live
-    usage; it simply cannot grow further.
+    Anchoring min_cpus and min_ram_mb to the recorded initial allocation
+    prevents shrinking multi-threaded containers down to 1 core while also
+    stopping the 2x max_ram_mb ratchet.
     """
     initial_cpus, initial_ram_mb = initial
     alloc_cpus = int(current_metrics["allocated_cpus"])
@@ -100,17 +108,20 @@ def build_dynamic_baseline(entity_type, initial, current_metrics):
     ram_ceiling_floor = 256 if entity_type == "LXC" else 1024
 
     return {
-        "min_cpus": 1,
+        "min_cpus": max(1, initial_cpus),
         "min_ram_mb": max(ram_floor, initial_ram_mb),
         "max_cpus": max(initial_cpus + 4, alloc_cpus),
         "max_ram_mb": max(ram_ceiling_floor, initial_ram_mb * 2, alloc_ram_mb),
     }
 
 
-def log_prediction(entity_id, predicted_usage, current_metrics, baseline, host_metrics, now):
-    """Records a prediction for the nightly trainer to review and learn from."""
-    storage.log_prediction(
-        entity_id,
+def _build_prediction_record(
+    entity_id, predicted_usage, current_metrics, baseline, host_metrics, now, ts=None
+) -> tuple:
+    """Builds the 24-element tuple matching storage._INSERT_PREDICTION_SQL."""
+    return (
+        str(entity_id),
+        ts if ts is not None else time.time(),
         predicted_usage["cpu_percent"],
         predicted_usage["ram_usage_mb"],
         predicted_usage.get("predicted_swap_mb", 0.0),
@@ -118,30 +129,46 @@ def log_prediction(entity_id, predicted_usage, current_metrics, baseline, host_m
         predicted_usage.get("recent_peak_disk_write", 0.0),
         predicted_usage.get("recent_peak_net_in", 0.0),
         predicted_usage.get("recent_peak_net_out", 0.0),
-        ctx_hour=now.hour,
-        ctx_dow=now.weekday(),
-        ctx_host_load_1m=host_metrics.get("load_avg_1m", 0.0),
-        ctx_host_load_5m=host_metrics.get("load_avg_5m", 0.0),
-        ctx_cpu_overcommit=host_metrics.get("cpu_overcommit_ratio", 0.0),
-        ctx_ram_overcommit=host_metrics.get("ram_overcommit_ratio", 0.0),
-        ctx_container_count=int(host_metrics.get("container_count", 0)),
-        ctx_ksm_sharing_mb=host_metrics.get("ksm_sharing_mb", 0.0),
-        ctx_actual_cpu=current_metrics.get("cpu_percent", 0.0),
-        ctx_actual_ram=current_metrics.get("ram_usage_mb", 0.0),
-        ctx_actual_swap=current_metrics.get("swap_mb", 0.0),
-        ctx_min_cpus=baseline.get("min_cpus", 0),
-        ctx_max_cpus=baseline.get("max_cpus", 0),
-        ctx_min_ram=baseline.get("min_ram_mb", 0),
-        ctx_max_ram=baseline.get("max_ram_mb", 0),
+        now.hour,
+        now.weekday(),
+        host_metrics.get("load_avg_1m", 0.0),
+        host_metrics.get("load_avg_5m", 0.0),
+        host_metrics.get("cpu_overcommit_ratio", 0.0),
+        host_metrics.get("ram_overcommit_ratio", 0.0),
+        int(host_metrics.get("container_count", 0)),
+        host_metrics.get("ksm_sharing_mb", 0.0),
+        current_metrics.get("cpu_percent", 0.0),
+        current_metrics.get("ram_usage_mb", 0.0),
+        current_metrics.get("swap_mb", 0.0),
+        baseline.get("min_cpus", 0),
+        baseline.get("max_cpus", 0),
+        baseline.get("min_ram_mb", 0),
+        baseline.get("max_ram_mb", 0),
     )
+
+
+def log_prediction(entity_id, predicted_usage, current_metrics, baseline, host_metrics, now):
+    """Records a prediction for the nightly trainer to review and learn from."""
+    storage.log_predictions_batch([
+        _build_prediction_record(
+            entity_id, predicted_usage, current_metrics, baseline, host_metrics, now
+        )
+    ])
 
 
 def process_entity(
     px_client, predictor, scaler, entity_id, entity_type,
     current_metrics, explicit_baselines, host_metrics, now,
+    initial_cache=None, check_vm_pending=True, prediction_batch=None,
 ):
     """Runs one predict → log → scale pass for a single LXC or VM."""
     tag = f"[{entity_type} {entity_id}]"
+
+    if current_metrics.get("lock"):
+        logger.debug(
+            f"{tag} Skipping cycle: entity is locked ({current_metrics['lock']})."
+        )
+        return
 
     # Skip recently booted entities to prevent learning from boot storms
     uptime = current_metrics.get("uptime", 0)
@@ -152,7 +179,9 @@ def process_entity(
         )
         return
 
-    initial = ensure_initial_allocation(px_client, entity_id, entity_type, current_metrics)
+    initial = ensure_initial_allocation(
+        px_client, entity_id, entity_type, current_metrics, cache=initial_cache
+    )
 
     # Determine baseline: Use explicit if it exists, otherwise build a dynamic one
     if entity_id in explicit_baselines:
@@ -175,23 +204,27 @@ def process_entity(
     if predicted_usage is None:
         return
 
-    try:
-        log_prediction(entity_id, predicted_usage, current_metrics, baseline, host_metrics, now)
-    except Exception as db_err:
-        logger.warning(
-            f"{tag} Failed to log prediction for reinforcement learning: {db_err}"
+    if prediction_batch is not None:
+        prediction_batch.append(
+            _build_prediction_record(
+                entity_id, predicted_usage, current_metrics, baseline, host_metrics, now
+            )
         )
+    else:
+        try:
+            log_prediction(entity_id, predicted_usage, current_metrics, baseline, host_metrics, now)
+        except Exception as db_err:
+            logger.warning(
+                f"{tag} Failed to log prediction for reinforcement learning: {db_err}"
+            )
 
     if entity_type == "LXC":
         scaler.evaluate_and_scale(
             entity_id, "LXC", baseline, predicted_usage, current_metrics,
             host_metrics=host_metrics,
         )
-    else:
-        # Compute optimal next-reboot sizing from 14-day rolling peak.
-        # No live hotplug is attempted for VMs — the config is written as
-        # a pending Proxmox entry that takes effect on the next reboot,
-        # ensuring the VM always has headroom without risking guest OS crashes.
+    elif check_vm_pending:
+        # Compute optimal next-reboot sizing from 14-day rolling peak periodically.
         rolling_peaks = storage.get_vm_rolling_peaks(entity_id)
         scaler.apply_vm_pending_config(
             entity_id, baseline, predicted_usage, current_metrics, rolling_peaks,
@@ -216,13 +249,15 @@ def build_host_metrics(px_client, all_lxc_metrics, all_vm_metrics):
     host_metrics["ram_overcommit_ratio"] = total_alloc_ram / total_ram_mb
     host_metrics["container_count"] = float(len(all_containers))
 
-    # Worst-case committed capacity — includes ALL entities (running + stopped).
-    # If every stopped VM/LXC were powered on simultaneously, the host must still
-    # be able to service all their configured allocations. The scaler refuses
-    # any scale-up that would push the total committed resources over the limit.
     committed = px_client.get_all_committed_resources()
     host_metrics["committed_cpus"] = committed["committed_cpus"]
     host_metrics["committed_ram_mb"] = committed["committed_ram_mb"]
+    host_metrics["running_committed_cpus"] = committed.get(
+        "running_committed_cpus", committed["committed_cpus"]
+    )
+    host_metrics["running_committed_ram_mb"] = committed.get(
+        "running_committed_ram_mb", committed["committed_ram_mb"]
+    )
     host_metrics["total_entity_count"] = committed["total_entity_count"]
     host_metrics["stopped_entity_count"] = committed["stopped_entity_count"]
 
@@ -262,8 +297,13 @@ def run():
         )
 
     # Main run loop
+    initial_cache = {}
+    cycle_count = 0
+
     while True:
         cycle_start_time = time.time()
+        check_vm_pending = cycle_count % max(1, VM_PENDING_CHECK_INTERVAL_CYCLES) == 0
+        prediction_batch = []
 
         try:
             # Re-fetch explicit baselines (from .env/DB)
@@ -297,16 +337,29 @@ def run():
                         process_entity(
                             px_client, predictor, scaler, entity_id, entity_type,
                             current_metrics, explicit_baselines, host_metrics, now,
+                            initial_cache=initial_cache,
+                            check_vm_pending=check_vm_pending,
+                            prediction_batch=prediction_batch,
                         )
                     except Exception as e:
                         logger.error(
                             f"[{entity_type} {entity_id}] Exception during autoscaling cycle: {e}",
                             exc_info=True,
                         )
+
+            if prediction_batch:
+                try:
+                    storage.log_predictions_batch(prediction_batch)
+                except Exception as db_err:
+                    logger.warning(
+                        f"Failed to batch-log predictions for reinforcement learning: {db_err}"
+                    )
         except Exception as e:
             # A transient failure (e.g. SQLite locked by the nightly trainer) must not
             # kill the daemon — log it and retry on the next cycle.
             logger.error(f"Autoscaling cycle failed: {e}", exc_info=True)
+
+        cycle_count += 1
 
         # Force garbage collection to keep daemon memory usage very low over time
         gc.collect()
