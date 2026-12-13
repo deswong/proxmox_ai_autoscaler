@@ -14,16 +14,16 @@ Zero database tuning, zero Prometheus stacks — just one service keeping your P
 
 | Feature | Details |
 |---|---|
-| **Proactive ML Scaling (LXC)** | LightGBM DART booster forecasts resource needs 2 minutes ahead — before spikes degrade performance |
-| **VM Right-Sizing (next reboot)** | Computes optimal CPU/RAM from 14-day observed peaks + 30% headroom; writes as pending Proxmox config |
+| **Proactive ML Scaling (LXC)** | Regularised LightGBM GBDT (`num_leaves=15`, early stopping, capped `LGB_INFERENCE_THREADS` / `LGB_TRAIN_THREADS`) trained on matching 1-minute RRD data (`timeframe="day"`) to forecast resource needs 2 minutes ahead |
+| **VM Right-Sizing (next reboot)** | Computes optimal CPU/RAM from 14-day blended observed stats (P95/avg/peak) sized from active running vCPUs + 30% RAM headroom; writes pending Proxmox config without self-escalation |
 | **108-Feature Prediction Engine** | Reads CPU, RAM, disk I/O, network I/O, host load averages, overcommit ratios, time-of-day (as native categoricals), and rate-of-change trends simultaneously |
-| **MAE Penalty-Weighted Training** | Nightly retraining boosts sample weight (1×–3×) for intervals where predictions were most wrong — models self-correct over time |
+| **Horizon-Aligned MAE Training** | Nightly retraining joins 1-minute RRD history with SQLite host context and evaluates errors at $t \to t + 2\text{ min}$ to boost sample weight (1×–3×) on past mistakes |
+| **Stability & Override Guards** | Requires sustained idle confirmation + hysteresis (`SCALE_DOWN_COOLDOWN_CYCLES`) before shrinking, respects manual admin increases (`MANUAL_OVERRIDE_GRACE_SECONDS`), and skips backup-locked guests |
 | **Performance Reporting** | Every scaling action is logged with before/after values. `report.py` shows savings (RAM freed, CPU freed), scale counts, and per-entity prediction accuracy |
-| **Host-Aware Scaling** | Three-tier host pressure response: normal → block scale-ups → actively reclaim RAM from idle containers |
-| **Rich Telemetry Storage** | Every prediction logs 17 environment fields to SQLite (hour, load avg, overcommit, actual usage) powering future training |
-| **Zero-Config Discovery** | No manual container lists required. Dynamic baselines auto-assigned to unknown containers |
+| **Host-Aware Overcommit Guard** | Three-tier host pressure response (`80%` active idle reclaim) plus configurable running overcommit limits (`MAX_CPU_OVERCOMMIT_RATIO`, `MAX_RAM_OVERCOMMIT_RATIO`) |
+| **WAL Telemetry Storage** | Batched SQLite writes (`WAL` mode + auto-`VACUUM`) capture 17 environment fields (`load_avg`, overcommit, actual CPU/RAM/swap) per cycle |
+| **Zero-Config Discovery & Swap** | Dynamic baselines anchored to initial Notes allocation (`min_cpus` = initial cores); opt-in LXC swap cap management (`LXC_MANAGE_SWAP=false` default) and automatic host `zram` detection |
 | **Boot Storm Protection** | 15-minute grace period after reboots prevents AI from learning from artificial startup spikes |
-| **Intelligent Swap Management** | ML-driven LXC swap cap sizing with Stepped Safe Flush — reclaims swap in 128MB steps down to 8MB to prevent IO stalls |
 | **Universal LXC Hotplugging** | Adjusts CPU and RAM live on containers — no restarts required |
 
 ---
@@ -58,28 +58,30 @@ LXC containers and VMs are fundamentally different in how Proxmox handles live r
 
 | | **LXC** | **VM** |
 |---|---|---|
-| **Scaling strategy** | Live hotplug (applies immediately) | Pending config (applies on next reboot) |
-| **Basis** | 2-min LightGBM forecast + 30% headroom | 14-day rolling observed peak + 30% headroom |
-| **Scale down** | ✅ Yes (kernel supports hot-unplug) | N/A — sized correctly for the next boot |
-| **Swap management** | ✅ ML-driven + safe flush | N/A (VMs manage swap internally) |
+| **Scaling strategy** | Live hotplug (applies immediately) | Pending config (applies on next reboot, checked every `VM_PENDING_CHECK_INTERVAL_CYCLES` cycles) |
+| **Basis** | 2-min LightGBM forecast + tapered RAM buffer (`max(smoothed, blended)` for CPU scale-up) | 14-day blended CPU (`0.50 × P95 + 0.30 × avg + 0.20 × peak`) + 14-day peak RAM + 30% headroom |
+| **Scale down** | ✅ Cooldown-gated (`SCALE_DOWN_COOLDOWN_CYCLES` + saturation projection) | N/A — sized for next boot from **active** running vCPUs |
+| **Swap management** | Opt-in (`LXC_MANAGE_SWAP=false` default; host `zram` aware) | N/A (VMs manage swap internally) |
 
 **VM Right-Sizing formula:**
 ```
-peak_ram_mb  = MAX(ctx_actual_ram)  over last 14 days
-peak_cpu_pct = MAX(ctx_actual_cpu%) over last 14 days
+cpu_basis    = 0.50 × p95_cpu% + 0.30 × avg_cpu% + 0.20 × peak_cpu%
+base_vcpus   = active_cores × active_sockets   (live running count, never pending)
+needed_cores = clamp( ceil(min(cpu_basis, 100) / 100 × base_vcpus × 1.20), 1, base_vcpus + 2 )
+target_cpus  = clamp( needed_cores, min_cpu, min(max_cpu, physical_cpus) )
 
-target_ram  = clamp( int(peak_ram_mb × 1.30), max(min_ram, 1024), max_ram )
-target_cpus = clamp( int(peak_cpu_pct/100 × cores × 1.20) + 1, min_cpu, max_cpu )
+peak_ram_mb  = MAX(ctx_actual_ram) over last 14 days
+target_ram   = clamp( int(peak_ram_mb × 1.30), max(min_ram, 1024), max_ram )
 ```
 
-The config is only written when the recommendation differs from current allocation by > 5% RAM or ≥ 1 CPU core, preventing redundant API calls every cycle. On day one (no telemetry yet), it bootstraps from the current-cycle LightGBM prediction peaks.
+The config is only written when the recommendation differs from the effective/pending config by > 5% RAM or ≥ 1 CPU core (or `sockets != 1`), preventing redundant API calls every cycle. On day one (no telemetry yet), it bootstraps from the current-cycle LightGBM prediction peaks.
 
-### 3. Self-Correcting Training (MAE Penalty Weights)
+### 3. Self-Correcting Training (1-Minute Alignment & MAE Penalty Weights)
 
-Each nightly training run compounds two signals into the LightGBM sample weights:
+Nightly training uses 1-minute resolution RRD data (`timeframe="day"`, 1,440 × 60s points) enriched with per-minute host/swap context from `prediction_logs`, filtering out reboot/downtime gaps > 180s so training features match live inference 1:1. Sample weights compound two signals:
 
 1. **Time-recency** — exponential ramp from 1× (oldest) to ~20× (most recent), so the model weights current patterns over old history
-2. **Error penalty** — for each training interval, the gap between the model's last prediction and the actual observed value (from `prediction_logs`) is normalised to a multiplier of **1×–3×**
+2. **Horizon-aligned error penalty** — compares each logged prediction at time $t$ against the observed `ctx_actual_*` at $t + 2\text{ min}$, normalised to a multiplier of **1×–3×**
 
 ```
 sample_weight[i] = time_weight[i] × error_penalty[i]   (normalised)
@@ -95,21 +97,20 @@ The training log shows: `342/1440 intervals boosted above 1× (max penalty: 2.73
 
 Training is computationally expensive. Inference is not. They are strictly separated:
 
-1. **Live Inference Daemon (`main.py`)** — runs every 60 seconds. Fetches the last 15 minutes of RRD metrics, runs them through pre-trained LightGBM `.lgb` weights in milliseconds (~3ms for 20 entities), hotplugs LXC resources if a significant change is predicted, and writes VM pending configs when the rolling peak warrants a change. Logs the full environment context (including actual observed usage) to SQLite on every cycle.
+1. **Live Inference Daemon (`main.py`)** — runs every 60 seconds (`Nice=10`). Reuses bulk `/lxc` and `/qemu` API responses, caches initial Notes allocations in memory, skips locked guests, runs single-threaded LightGBM inference (`LGB_INFERENCE_THREADS=1`), hotplugs LXC resources with cooldown/override protection, evaluates VM pending configs periodically (`VM_PENDING_CHECK_INTERVAL_CYCLES`), and flushes one batched SQLite WAL write per cycle. Systemd is rate-limited (`StartLimitBurst=5` per `300s`).
+2. **Nightly Batch Trainer (`train_models.py`)** — runs at 3 AM via cron under `nice -n 15 ionice -c 3`. Fetches 1-minute RRD history (`timeframe="day"`), joins logged SQLite context and horizon-aligned MAE penalties, trains regularised LightGBM GBDT regressors (`num_leaves=15`, chronological early stopping, `LGB_TRAIN_THREADS=2`), and prunes/vacuums old SQLite rows.
 
-2. **Nightly Batch Trainer (`train_models.py`)** — runs at 3AM via cron. Downloads the last week of RRD history, joins it against the telemetry log to build MAE-penalty weights, and trains a fresh LightGBM DART regressor for every LXC and VM. New `.lgb` weights are available to the daemon by dawn.
+### 5. Host-Aware Pressure & Overcommit Response
 
-### 5. Host-Aware, Three-Tier Pressure Response
-
-Every 60-second cycle, the daemon checks the physical node's CPU, RAM, and swap utilization. The response is *graduated*, not binary:
+Every 60-second cycle, the daemon checks physical node CPU, RAM, physical disk swap (filtering out `/dev/zram*`), and running overcommit ratios. The response is *graduated*:
 
 | Host RAM % | Action |
 |---|---|
-| < 85% | Normal operation |
-| 85–90% | Block scale-ups to prevent making things worse |
-| **> 90%** | **Block scale-ups** *and* **actively push idle containers down** — if a container uses < 50% of its RAM allocation, shrink it to `usage × 1.5` (floored at `min_ram_mb`) |
+| `< 80%` | Normal operation (subject to `HOST_RAM_RESERVE_PERCENT` & overcommit budgets) |
+| `80–85%` | **Active idle reclaim**: if a container uses `< 50%` of its RAM allocation, shrink it toward `usage × 1.5` (respecting `min_ram_mb`, active swap headroom, and manual override grace) |
+| `>= 85%` | **Block all scale-ups** (`MAX_HOST_RAM_ALLOCATION_PERCENT`) **and** actively reclaim idle containers |
 
-The active reclaim guard is conservative: **both** conditions must be true simultaneously, so a busy container is never shrunk during a host-wide load event.
+For a full breakdown of the production audit findings and architectural fixes behind these defaults, see [docs/PERFORMANCE_OPTIMIZATIONS.md](docs/PERFORMANCE_OPTIMIZATIONS.md).
 
 ---
 
@@ -143,30 +144,46 @@ nano /opt/proxmox-ai-autoscaler/.env
 ### Authentication
 ```env
 PROXMOX_HOST=192.168.1.10
-PROXMOX_TOKEN_ID=root@pam!autoscaler
+PROXMOX_USER=root@pam
+PROXMOX_TOKEN_ID=autoscaler
 PROXMOX_TOKEN_SECRET=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
 NODE_NAME=pve
 ```
 
-### Host Safety Limits
+### Host Safety Limits & Overcommit Guard
 ```env
 # Scale-up blocked when host CPU/RAM exceeds these thresholds (hard cap: 95%)
 MAX_HOST_CPU_ALLOCATION_PERCENT=85
 MAX_HOST_RAM_ALLOCATION_PERCENT=85
+HOST_RAM_RESERVE_PERCENT=15
 
-# All scale-ups blocked when host swap exceeds this (host is IO-starved)
+# Overcommit ceilings (relative to physical CPUs and usable host RAM after reserve)
+MAX_CPU_OVERCOMMIT_RATIO=4.0
+MAX_RAM_OVERCOMMIT_RATIO=1.5
+INCLUDE_STOPPED_IN_CAPACITY_GUARD=false
+
+# Scale-ups blocked when physical disk swap exceeds this (in-RAM zram is ignored)
 MAX_HOST_SWAP_USAGE_PERCENT=20
 ```
 
 > ⚠️ Never set the CPU/RAM thresholds to 100% — the hypervisor kernel needs headroom to operate.
 
+### Scaling Stability & Thread Caps
+```env
+SCALE_DOWN_COOLDOWN_CYCLES=15         # Consecutive idle 60s cycles before normal shrink
+MANUAL_OVERRIDE_GRACE_SECONDS=3600    # Hold scale-downs after manual admin increases
+VM_PENDING_CHECK_INTERVAL_CYCLES=30   # Evaluate VM 14-day pending config every 30 min
+LGB_INFERENCE_THREADS=1               # Threads per live LightGBM prediction
+LGB_TRAIN_THREADS=2                   # Threads for nightly training
+```
+
 ### Swap Management (LXC Only)
 ```env
-LXC_TARGET_SWAP_MB=-1        # -1 = auto-size from ML peak, 0 = disable swap, N = fixed MB
-LXC_MIN_SWAP_MB=256          # Floor applied in auto mode
-SWAP_FLUSH_THRESHOLD_PERCENT=50  # Flush swap when usage > 50% of cap
-SWAP_DRAIN_MB=8              # Minimal swap limit to avoid 'N/A' in UI
-SWAP_STEP_REDUCTION_MB=128   # Max swap to reclaim per 60s cycle during flush
+# Opt-in only (false by default). Proxmox LXC RRD lacks swap telemetry and
+# tightening cgroup v2 memory.swap.max cannot force swapped pages back into RAM.
+LXC_MANAGE_SWAP=false
+LXC_TARGET_SWAP_MB=-1        # -1 = auto-size from ML/observed peak, N = fixed MB
+LXC_MIN_SWAP_MB=256          # Floor applied when LXC_MANAGE_SWAP=true
 ```
 
 ### Per-Container Baselines
@@ -184,14 +201,14 @@ Containers without an explicit baseline get a **dynamic baseline** anchored to t
 
 | Bound | Dynamic value |
 |---|---|
-| `min_cpus` | 1 |
+| `min_cpus` | original cores (floor 1) |
 | `min_ram_mb` | original RAM (floor 128 MB LXC / 1024 MB VM) |
 | `max_cpus` | original cores + 4 (never below current) |
 | `max_ram_mb` | 2 × original RAM (never below current) |
 
-Edit the numbers in the Notes stamp to re-anchor a container.
+Edit or remove the `[Proxmox AI Autoscaler - Initial Allocation]` Notes stamp (and update any explicit `.env` baselines) if you manually resize a container and want the new allocation to become its baseline.
 
-> **Worst-case capacity guard:** scale-ups are refused or clamped if the total *configured* allocation across all LXCs and VMs (running **and** stopped) would exceed `MAX_HOST_CPU_ALLOCATION_PERCENT` of physical CPUs, or total RAM minus `HOST_RAM_RESERVE_PERCENT`. Look for `WORST-CASE CPU CAP` / `WORST-CASE RAM CAP` in the log.
+> **Capacity guard:** scale-ups are refused or clamped if live free host RAM would drop below `HOST_RAM_RESERVE_PERCENT`, or if running allocations (or all allocations when `INCLUDE_STOPPED_IN_CAPACITY_GUARD=true`) would exceed `MAX_CPU_OVERCOMMIT_RATIO` / `MAX_RAM_OVERCOMMIT_RATIO`. Look for `AVAILABLE-RAM CAP`, `WORST-CASE CPU CAP`, or `WORST-CASE RAM CAP` in the log.
 
 > **VM note:** Proxmox enforces a 1024 MB minimum for VM memory. The autoscaler does *not* live-hotplug VMs — it writes optimal sizing as a pending config that applies on the next reboot, based on the VM's observed peak usage over the last 14 days.
 
@@ -221,15 +238,15 @@ This sets `vm.swappiness=1` and `vm.vfs_cache_pressure=50`, telling the kernel t
 
 ## 🗃️ Telemetry Database
 
-Every prediction is logged to a local SQLite file (`autoscaler.db`) capturing:
+Every prediction is logged in a single batched transaction per cycle to a local `WAL`-mode SQLite file (`autoscaler.db`) capturing:
 
 | Column group | Fields |
 |---|---|
 | Predicted values | `predicted_cpu`, `predicted_ram`, `predicted_swap`, `pred_disk_*`, `pred_net_*` |
-| Environment snapshot | `ctx_hour`, `ctx_dow`, `ctx_host_load_1m`, `ctx_host_load_5m`, `ctx_cpu_overcommit`, `ctx_ram_overcommit`, `ctx_container_count` |
-| Actual observed | `ctx_actual_cpu`, `ctx_actual_ram` |
+| Environment snapshot | `ctx_hour`, `ctx_dow`, `ctx_host_load_1m`, `ctx_host_load_5m`, `ctx_cpu_overcommit`, `ctx_ram_overcommit`, `ctx_container_count`, `ctx_ksm_sharing_mb` |
+| Actual observed | `ctx_actual_cpu`, `ctx_actual_ram`, `ctx_actual_swap` |
 
-The `ctx_actual_*` columns are the key feedback loop — the nightly trainer computes `|predicted - actual|` per interval and boosts sample weights for intervals where the model previously erred, so training accuracy improves automatically over time.
+The `ctx_actual_*` columns are the key feedback loop — the nightly trainer joins per-minute SQLite context (including `ctx_actual_swap`) into the 1-minute RRD training matrix and evaluates horizon-aligned `|predicted - actual|` penalties so accuracy improves over time.
 
 **`scale_events` table** records every actual resource change the autoscaler makes:
 
@@ -241,7 +258,7 @@ The `ctx_actual_*` columns are the key feedback loop — the nightly trainer com
 | `ram_before_mb` / `ram_after_mb` | RAM allocation before and after |
 | `cpu_delta` / `ram_delta_mb` | Net change (negative = freed) |
 
-Both tables are retained for 14 days and pruned automatically each training run.
+`prediction_logs` is pruned after 14 days and automatically checkpointed/`VACUUM`ed when large deletions accumulate.
 
 ---
 
@@ -317,7 +334,10 @@ Stops the service, removes cron jobs, and deletes all files under `/opt/proxmox-
 > Check that `min_ram_mb` is configured in `.env`. By default the dynamic baseline anchors `min_ram_mb` to the container's original allocation (from the Notes stamp), so it never shrinks below what you provisioned.
 
 **Scale-ups are blocked with `WORST-CASE CPU CAP` / `WORST-CASE RAM CAP`**
-> The configured allocations of all entities, including stopped ones, already exceed the host budget. Reduce allocations on stopped guests, or raise `MAX_HOST_CPU_ALLOCATION_PERCENT` / lower `HOST_RAM_RESERVE_PERCENT`.
+> Your running allocations exceed `MAX_CPU_OVERCOMMIT_RATIO` / `MAX_RAM_OVERCOMMIT_RATIO` (or `INCLUDE_STOPPED_IN_CAPACITY_GUARD=true` is counting stopped guests). Adjust the overcommit ratios in `.env` (or set to `0` to rely solely on live free RAM + `HOST_RAM_RESERVE_PERCENT`).
+
+**Upgrading from an older version (models trained on 30-min `week` RRD data)**
+> Clear stale models in `/opt/proxmox-ai-autoscaler/models/*.lgb` (and legacy `*.json` files), review any stale `.env` limits or `[Proxmox AI Autoscaler - Initial Allocation]` Notes stamps, re-run `install.sh` to update the systemd unit and cron job, and run `python train_models.py` once so fresh 1-minute models are built immediately.
 
 ---
 

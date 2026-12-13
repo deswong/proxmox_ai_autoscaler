@@ -67,10 +67,14 @@ cat > "$SERVICE_FILE" << EOF
 [Unit]
 Description=Proxmox Universal AI Autoscaler Service
 After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
 User=root
+Nice=10
+IOSchedulingClass=best-effort
 WorkingDirectory=${APP_DIR}
 ExecStart=${APP_DIR}/venv/bin/python ${APP_DIR}/main.py
 Restart=on-failure
@@ -86,7 +90,7 @@ systemctl enable "$SERVICE_NAME"
 
 # 7. Setup Backup/Trainer Cron Job
 echo "🕒 Configuring nightly XGBoost batch training (Cron)..."
-CRON_JOB="0 3 * * * cd ${APP_DIR} && ${APP_DIR}/venv/bin/python ${APP_DIR}/train_models.py >> ${LOG_FILE} 2>&1"
+CRON_JOB="0 3 * * * cd ${APP_DIR} && nice -n 15 ionice -c 3 ${APP_DIR}/venv/bin/python ${APP_DIR}/train_models.py >> ${LOG_FILE} 2>&1"
 # Check if cron job already exists
 if crontab -l 2>/dev/null | grep -q "${APP_DIR}/train_models.py"; then
     echo "✅ Cron job already configured."

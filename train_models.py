@@ -3,7 +3,12 @@ import os
 import logging
 import numpy as np
 import lightgbm as lgb
-from config import EXCLUDED_LXCS, EXCLUDED_VMS, TRAINING_DAYS_LOOKBACK
+from config import (
+    EXCLUDED_LXCS,
+    EXCLUDED_VMS,
+    LGB_TRAIN_THREADS,
+    TRAINING_DAYS_LOOKBACK,
+)
 from proxmox_api import ProxmoxClient
 import storage
 
@@ -15,22 +20,123 @@ logger = logging.getLogger("train_models")
 
 
 
-def train_for_entity(px_client, entity_id, entity_type, models_dir="./models"):
+def _build_shared_context(px_client) -> dict:
     """
-    Pulls historical RRD data based on the configured lookback window,
-    constructs the feature matrix, and trains three LightGBM regressors:
-    one for CPU%, one for RAM MB, and one for swap MB (LXC only).
+    Fetches node-level RRD (1-minute resolution) and cluster overcommit metrics
+    once per training run rather than repeating 4 API calls per entity.
     """
-    # Proxmox API only accepts specific timeframe strings.
-    if TRAINING_DAYS_LOOKBACK <= 7:
-        timeframe = "week"
-    elif TRAINING_DAYS_LOOKBACK <= 30:
-        timeframe = "month"
-    else:
-        timeframe = "year"
+    node_rrd = px_client.get_node_rrd_history(timeframe="day")
+    node_context_by_time = {}
+    for n in node_rrd:
+        ts = n.get("time", 0)
+        if ts == 0:
+            continue
+        mem_total = n.get("memtotal", 0) or 1
+        swap_total = n.get("swaptotal", 0) or 1
+        node_context_by_time[ts] = {
+            "cpu_pct": float(n.get("cpu", 0.0) * 100),
+            "ram_pct": float(n.get("memused", 0.0) / mem_total * 100),
+            "swap_pct": float(n.get("swapused", 0.0) / swap_total * 100),
+        }
+
+    all_lxc = px_client.get_all_lxc_metrics()
+    all_vm = px_client.get_all_vm_metrics()
+    all_containers = {**all_lxc, **all_vm}
+    host_info = px_client.get_host_usage()
+    physical_cpus = max(host_info.get("physical_cpus", 1), 1)
+    total_ram_mb = max(host_info.get("total_ram_mb", 1.0), 1.0)
+    total_alloc_cpus = sum(m.get("allocated_cpus", 0) for m in all_containers.values())
+    total_alloc_ram = sum(m.get("allocated_ram_mb", 0.0) for m in all_containers.values())
+
+    return {
+        "node_context_by_time": node_context_by_time,
+        "cpu_overcommit": total_alloc_cpus / physical_cpus,
+        "ram_overcommit": total_alloc_ram / total_ram_mb,
+        "container_count": float(len(all_containers)),
+    }
+
+
+def _is_contiguous_window(window_slice: list, max_gap_sec: int = 180) -> bool:
+    """Returns False if consecutive samples have a downtime/reboot gap > max_gap_sec."""
+    for idx in range(1, len(window_slice)):
+        prev_ts = window_slice[idx - 1].get("time", 0)
+        curr_ts = window_slice[idx].get("time", 0)
+        if prev_ts and curr_ts and (curr_ts - prev_ts) > max_gap_sec:
+            return False
+    return True
+
+
+def _train_regressor(X_matrix, y_target, sample_weights, categorical_features):
+    """
+    Trains a regularised LightGBM GBDT regressor with chronological early
+    stopping when >= 100 samples are available.
+    """
+    lgb_params = {
+        "objective": "regression",
+        "metric": "rmse",
+        "boosting_type": "gbdt",
+        "num_leaves": 15,
+        "min_child_samples": 20,
+        "learning_rate": 0.05,
+        "feature_fraction": 0.8,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 5,
+        "reg_alpha": 0.1,
+        "reg_lambda": 1.0,
+        "num_threads": LGB_TRAIN_THREADS,
+        "verbose": -1,
+    }
+    n_samples = len(X_matrix)
+    if n_samples >= 100:
+        split_idx = max(1, int(n_samples * 0.85))
+        ds_train = lgb.Dataset(
+            X_matrix[:split_idx],
+            label=y_target[:split_idx],
+            weight=sample_weights[:split_idx],
+            categorical_feature=categorical_features,
+            free_raw_data=True,
+        )
+        ds_val = lgb.Dataset(
+            X_matrix[split_idx:],
+            label=y_target[split_idx:],
+            weight=sample_weights[split_idx:],
+            categorical_feature=categorical_features,
+            reference=ds_train,
+            free_raw_data=True,
+        )
+        return lgb.train(
+            lgb_params,
+            ds_train,
+            num_boost_round=150,
+            valid_sets=[ds_val],
+            callbacks=[lgb.early_stopping(stopping_rounds=20, verbose=False)],
+        )
+
+    ds_all = lgb.Dataset(
+        X_matrix,
+        label=y_target,
+        weight=sample_weights,
+        categorical_feature=categorical_features,
+        free_raw_data=True,
+    )
+    return lgb.train(lgb_params, ds_all, num_boost_round=80)
+
+
+def train_for_entity(
+    px_client, entity_id, entity_type, models_dir="./models", shared_context=None
+):
+    """
+    Pulls 1-minute resolution RRD data (timeframe="day", matching live inference),
+    joins logged SQLite context (load, KSM, overcommit, swap), and trains
+    LightGBM regressors for CPU%, RAM MB, and swap MB (LXC only).
+    """
+    # Always train on 1-minute RRD resolution ("day" = 1440 x 60s samples) so
+    # lookback (15 min), prediction horizon (+2 min), and deltas match predictor.py 1:1.
+    timeframe = "day"
 
     logger.info(
-        f"Fetching {TRAINING_DAYS_LOOKBACK} days of RRD data ({timeframe}) for {entity_type} {entity_id}..."
+        f"Fetching 1-minute RRD data ({timeframe}; lookback={TRAINING_DAYS_LOOKBACK}d) "
+        f"for {entity_type} {entity_id}..."
     )
 
     if entity_type == "LXC":
@@ -52,36 +158,15 @@ def train_for_entity(px_client, entity_id, entity_type, models_dir="./models"):
             "using pure time-based weights for this training run."
         )
 
-    # Fetch node-level RRD for the same timeframe to provide host context features.
-    # Build a {unix_time: {cpu%, ram%, swap%}} lookup keyed to the nearest minute.
-    node_rrd = px_client.get_node_rrd_history(timeframe=timeframe)
-    node_context_by_time = {}
-    for n in node_rrd:
-        ts = n.get("time", 0)
-        if ts == 0:
-            continue
-        mem_total = n.get("memtotal", 0) or 1  # avoid division by zero
-        swap_total = n.get("swaptotal", 0) or 1
-        node_context_by_time[ts] = {
-            "cpu_pct": float(n.get("cpu", 0.0) * 100),
-            "ram_pct": float(n.get("memused", 0.0) / mem_total * 100),
-            "swap_pct": float(n.get("swapused", 0.0) / swap_total * 100),
-        }
+    if shared_context is None:
+        shared_context = _build_shared_context(px_client)
 
-    # Compute cluster overcommit once at training start (one extra API call).
-    # Live-only fields (load_avg, ksm) remain 0.0 in training — the model will start
-    # weighting them once they accumulate in prediction_logs from live cycles.
-    all_lxc = px_client.get_all_lxc_metrics()
-    all_vm = px_client.get_all_vm_metrics()
-    all_containers = {**all_lxc, **all_vm}
-    host_info = px_client.get_host_usage()
-    physical_cpus = max(host_info.get("physical_cpus", 1), 1)
-    total_ram_mb = max(host_info.get("total_ram_mb", 1.0), 1.0)
-    total_alloc_cpus = sum(m.get("allocated_cpus", 0) for m in all_containers.values())
-    total_alloc_ram = sum(m.get("allocated_ram_mb", 0.0) for m in all_containers.values())
-    cpu_overcommit = total_alloc_cpus / physical_cpus
-    ram_overcommit = total_alloc_ram / total_ram_mb
-    container_count = float(len(all_containers))
+    node_context_by_time = shared_context["node_context_by_time"]
+    default_cpu_overcommit = shared_context["cpu_overcommit"]
+    default_ram_overcommit = shared_context["ram_overcommit"]
+    default_container_count = shared_context["container_count"]
+
+    context_by_minute = storage.get_recent_context_by_minute(entity_id, hours=26)
 
     valid_metrics = [
         m
@@ -114,6 +199,10 @@ def train_for_entity(px_client, entity_id, entity_type, models_dir="./models"):
     LOOKBACK = 15
 
     for i in range(LOOKBACK, len(valid_metrics) - PREDICTION_HORIZON):
+        window_with_target = valid_metrics[i - LOOKBACK : i + PREDICTION_HORIZON + 1]
+        if not _is_contiguous_window(window_with_target):
+            continue
+
         past_window = valid_metrics[i - LOOKBACK : i]
         target = valid_metrics[i + PREDICTION_HORIZON]
 
@@ -131,21 +220,23 @@ def train_for_entity(px_client, entity_id, entity_type, models_dir="./models"):
         # Append 18 global context features to match the predictor layout exactly.
         # Feature order MUST stay in sync with Predictor._build_context_features().
         window_ts = past_window[-1].get("time", 0)
+        minute_ts = int(window_ts) - (int(window_ts) % 60) if window_ts else 0
         host_snap = node_context_by_time.get(
             window_ts,
-            # try nearest minute bucket (node RRD may be rounded differently)
-            node_context_by_time.get(window_ts - (window_ts % 60), {}),
+            node_context_by_time.get(minute_ts, {}),
         )
+        logged_snap = context_by_minute.get(minute_ts, {})
+
         # [90-99] Node health (10 values)
         features.append(host_snap.get("cpu_pct", 0.0))
         features.append(host_snap.get("ram_pct", 0.0))
         features.append(host_snap.get("swap_pct", 0.0))
-        features.append(0.0)  # load_avg_1m — not in RRD; populated at inference time
-        features.append(0.0)  # load_avg_5m — not in RRD; populated at inference time
-        features.append(0.0)  # ksm_sharing_mb — not in RRD; populated at inference time
-        features.append(cpu_overcommit)  # cluster CPU overcommit ratio
-        features.append(ram_overcommit)  # cluster RAM overcommit ratio
-        features.append(container_count)  # number of running containers
+        features.append(logged_snap.get("load_avg_1m", 0.0))
+        features.append(logged_snap.get("load_avg_5m", 0.0))
+        features.append(logged_snap.get("ksm_sharing_mb", 0.0))
+        features.append(logged_snap.get("cpu_overcommit_ratio", default_cpu_overcommit))
+        features.append(logged_snap.get("ram_overcommit_ratio", default_ram_overcommit))
+        features.append(logged_snap.get("container_count", default_container_count))
         features.append(0.0)  # reserved
         # [100-101] Temporal context (2 values)
         window_dt = datetime.datetime.fromtimestamp(window_ts) if window_ts else datetime.datetime.now()
@@ -164,8 +255,20 @@ def train_for_entity(px_client, entity_id, entity_type, models_dir="./models"):
         window_timestamps.append(window_ts)
         y_cpu.append(target.get("cpu", 0.0) * 100)
         y_ram.append(target.get("mem", 0.0) / (1024 * 1024))
-        # Proxmox RRD returns swap in bytes for LXCs; default to 0 if absent
-        y_swap.append(target.get("swap", 0.0) / (1024 * 1024))
+        # Proxmox LXC RRD lacks swap; fall back to logged ctx_actual_swap when absent
+        if target.get("swap") is not None:
+            y_swap.append(float(target["swap"]) / (1024 * 1024))
+        else:
+            target_ts = int(target.get("time", 0) or 0)
+            target_min = target_ts - (target_ts % 60)
+            y_swap.append(float(context_by_minute.get(target_min, {}).get("swap_mb", 0.0)))
+
+    if len(X_matrix) < 10:
+        logger.warning(
+            f"Not enough contiguous windows to train {entity_type} {entity_id} "
+            f"({len(X_matrix)} windows)."
+        )
+        return
 
     X_matrix = np.array(X_matrix)
     y_cpu = np.array(y_cpu)
@@ -173,14 +276,6 @@ def train_for_entity(px_client, entity_id, entity_type, models_dir="./models"):
     y_swap = np.array(y_swap)
 
     # Sample weights: compound time-recency with prediction-error penalties.
-    #
-    # 1. Time-recency: exponential ramp from e^0=1 to e^3≈20 so recent
-    #    intervals are favoured over old history.
-    # 2. Error penalty: for intervals where a previous model run made a
-    #    large prediction error (from prediction_logs telemetry), multiply
-    #    the sample weight by 1.0–3.0 so XGBoost trains harder on mistakes.
-    #
-    # Both components are then re-normalised so weights sum to 1.
     n_samples = len(X_matrix)
     time_weights = np.exp(np.linspace(0, 3, n_samples))  # e^0 → e^3 ≈ 20
 
@@ -206,57 +301,24 @@ def train_for_entity(px_client, entity_id, entity_type, models_dir="./models"):
 
     logger.info(f"Training LightGBM regressors for {entity_type} {entity_id}...")
 
-    # LightGBM params — DART booster reduces over-fitting on the recency-weighted distribution.
-    # hour_of_day (feature index 100) and day_of_week (101) are declared as ordered categoricals
-    # so LightGBM learns temporal thresholds rather than treating them as continuous floats.
-    _lgb_params = {
-        "objective": "regression",
-        "metric": "rmse",
-        "boosting_type": "dart",
-        "num_leaves": 63,
-        "learning_rate": 0.05,
-        "feature_fraction": 0.8,
-        "bagging_fraction": 0.8,
-        "bagging_freq": 5,
-        "verbose": -1,
-    }
-    # Feature indices of temporals — these are declared categorical so LightGBM
+    # Feature indices of temporals — declared categorical so LightGBM
     # groups hours and weekdays into ordered buckets rather than treating them as floats.
     _categorical_features = [100, 101]
-    _num_boost_round = 300
 
     if not os.path.exists(models_dir):
         os.makedirs(models_dir)
 
     prefix = entity_type.lower()
 
-    ds_cpu = lgb.Dataset(
-        X_matrix, label=y_cpu,
-        weight=sample_weights,
-        categorical_feature=_categorical_features,
-        free_raw_data=True,
-    )
-    model_cpu = lgb.train(_lgb_params, ds_cpu, num_boost_round=_num_boost_round)
+    model_cpu = _train_regressor(X_matrix, y_cpu, sample_weights, _categorical_features)
     model_cpu.save_model(os.path.join(models_dir, f"{prefix}_{entity_id}_cpu.lgb"))
 
-    ds_ram = lgb.Dataset(
-        X_matrix, label=y_ram,
-        weight=sample_weights,
-        categorical_feature=_categorical_features,
-        free_raw_data=True,
-    )
-    model_ram = lgb.train(_lgb_params, ds_ram, num_boost_round=_num_boost_round)
+    model_ram = _train_regressor(X_matrix, y_ram, sample_weights, _categorical_features)
     model_ram.save_model(os.path.join(models_dir, f"{prefix}_{entity_id}_ram.lgb"))
 
     # Swap predictor is LXC-only (VMs manage swap inside the guest OS)
     if entity_type == "LXC" and y_swap.sum() > 0:
-        ds_swap = lgb.Dataset(
-            X_matrix, label=y_swap,
-            weight=sample_weights,
-            categorical_feature=_categorical_features,
-            free_raw_data=True,
-        )
-        model_swap = lgb.train(_lgb_params, ds_swap, num_boost_round=_num_boost_round)
+        model_swap = _train_regressor(X_matrix, y_swap, sample_weights, _categorical_features)
         model_swap.save_model(
             os.path.join(models_dir, f"{prefix}_{entity_id}_swap.lgb")
         )
@@ -276,6 +338,11 @@ def train_for_entity(px_client, entity_id, entity_type, models_dir="./models"):
 
 
 def run():
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+
     logger.info("Starting Nightly LightGBM Batch Training Daemon...")
     px_client = ProxmoxClient()
     if not px_client.proxmox:
@@ -283,6 +350,7 @@ def run():
         return
 
     storage.init_db()
+    shared_context = _build_shared_context(px_client)
 
     # Discover and train all LXCs then all VMs on this node.
     all_lxc_ids = px_client.get_all_lxc_ids()
@@ -299,7 +367,7 @@ def run():
             continue
 
         try:
-            train_for_entity(px_client, lxc_id, "LXC")
+            train_for_entity(px_client, lxc_id, "LXC", shared_context=shared_context)
         except Exception as e:
             logger.error(f"Fatal error training LXC {lxc_id}: {e}")
 
@@ -317,7 +385,7 @@ def run():
                 continue
 
             try:
-                train_for_entity(px_client, vm_id, "VM")
+                train_for_entity(px_client, vm_id, "VM", shared_context=shared_context)
             except Exception as e:
                 logger.error(f"Fatal error training VM {vm_id}: {e}")
 

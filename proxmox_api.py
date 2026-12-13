@@ -1,4 +1,5 @@
 import logging
+import socket
 import time
 from proxmoxer import ProxmoxAPI
 import urllib3
@@ -20,6 +21,9 @@ logger = logging.getLogger("proxmox_api")
 
 class ProxmoxClient:
     def __init__(self):
+        self._last_raw_lxcs = None
+        self._last_raw_vms = None
+        self._last_raw_ts = 0.0
         try:
             self.proxmox = ProxmoxAPI(
                 PROXMOX_HOST,
@@ -37,6 +41,46 @@ class ProxmoxClient:
             logger.error(f"Failed to connect to Proxmox API: {e}")
             self.proxmox = None
 
+    @staticmethod
+    def _is_lock_error(err: Exception) -> bool:
+        """Returns True when Proxmox rejected an operation because the guest is locked."""
+        return "is locked" in str(err).lower()
+
+    @staticmethod
+    def _read_local_disk_swap_percent(fallback_swap_percent: float) -> tuple:
+        """
+        When running directly on the target Proxmox node, inspects /proc/swaps
+        to distinguish physical disk swap from compressed in-RAM zram swap.
+        Returns (disk_swap_percent, zram_active).
+        """
+        is_local = (
+            PROXMOX_HOST in ("127.0.0.1", "localhost")
+            or socket.gethostname() == NODE_NAME
+        )
+        if not is_local:
+            return float(fallback_swap_percent), False
+
+        try:
+            disk_total_kb = 0
+            disk_used_kb = 0
+            zram_active = False
+            with open("/proc/swaps", "r", encoding="utf-8") as f:
+                lines = f.readlines()[1:]  # skip header
+            for line in lines:
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                device, _, size_kb, used_kb = parts[0], parts[1], int(parts[2]), int(parts[3])
+                if device.startswith("/dev/zram"):
+                    zram_active = True
+                else:
+                    disk_total_kb += size_kb
+                    disk_used_kb += used_kb
+            disk_swap_pct = (disk_used_kb / disk_total_kb * 100.0) if disk_total_kb > 0 else 0.0
+            return float(disk_swap_pct), zram_active
+        except Exception:
+            return float(fallback_swap_percent), False
+
     def get_host_usage(self) -> dict:
         """
         Fetches CPU, RAM, swap, load averages, KSM activity, and physical CPU
@@ -44,6 +88,7 @@ class ProxmoxClient:
         """
         _empty = {
             "cpu_percent": 0.0, "ram_percent": 0.0, "swap_percent": 0.0,
+            "disk_swap_percent": 0.0, "zram_active": False,
             "total_ram_mb": 0.0, "physical_cpus": 1,
             "load_avg_1m": 0.0, "load_avg_5m": 0.0, "ksm_sharing_mb": 0.0,
         }
@@ -65,6 +110,7 @@ class ProxmoxClient:
             swap_total = status.get("swap", {}).get("total", 0)
             swap_used = status.get("swap", {}).get("used", 0)
             swap_percent = (swap_used / swap_total * 100) if swap_total > 0 else 0
+            disk_swap_percent, zram_active = self._read_local_disk_swap_percent(swap_percent)
 
             # load averages (1-min, 5-min) — list of strings
             loadavg = status.get("loadavg", ["0", "0", "0"])
@@ -83,6 +129,8 @@ class ProxmoxClient:
                 "cpu_percent": float(cpu_percent),
                 "ram_percent": float(ram_percent),
                 "swap_percent": float(swap_percent),
+                "disk_swap_percent": float(disk_swap_percent),
+                "zram_active": zram_active,
                 "total_ram_mb": float(mem_total / (1024 * 1024)),
                 "physical_cpus": physical_cpus,
                 "load_avg_1m": load_1m,
@@ -94,24 +142,30 @@ class ProxmoxClient:
             return _empty
 
 
-    def update_lxc_resources(self, lxc_id: str, cpus: int, ram_mb: int, swap_mb: int = 0):
-        """Updates the CPU cores and RAM allocation of a running LXC."""
+    def update_lxc_resources(self, lxc_id: str, cpus: int, ram_mb: int, swap_mb: int = None):
+        """Updates the CPU cores, RAM allocation, and optionally swap cap of a running LXC."""
         if not self.proxmox:
             return False
 
         max_retries = 3
+        kwargs = {"cores": int(cpus), "memory": int(ram_mb)}
+        if swap_mb is not None:
+            kwargs["swap"] = int(swap_mb)
 
         for attempt in range(max_retries):
             try:
                 # Proxmox config API expects memory and swap in MB
-                self.node.lxc(lxc_id).config.put(
-                    cores=int(cpus), memory=int(ram_mb), swap=int(swap_mb)
-                )
+                self.node.lxc(lxc_id).config.put(**kwargs)
                 logger.info(
                     f"[LXC {lxc_id}] Successfully hotplugged resources: {cpus} cores, {ram_mb} MB RAM"
                 )
                 return True
             except Exception as e:
+                if self._is_lock_error(e):
+                    logger.warning(
+                        f"[LXC {lxc_id}] Skipping update: container is locked ({e})"
+                    )
+                    return False
                 logger.error(
                     f"Failed to update resources for LXC {lxc_id} (Attempt {attempt + 1}/{max_retries}): {e}"
                 )
@@ -122,6 +176,9 @@ class ProxmoxClient:
 
     def flush_lxc_swap(self, lxc_id: str) -> bool:
         """
+        DEPRECATED: No longer invoked by Scaler (tightening cgroup v2 memory.swap.max
+        cannot force swapped pages back into RAM). Retained for backward compatibility.
+
         Nudges the LXC swap cap down by one step (SWAP_STEP_REDUCTION_MB) to create
         gentle cgroup back-pressure, encouraging the kernel to page active swap blocks
         back into RAM without forcing a hard synchronous reclaim.
@@ -244,7 +301,12 @@ class ProxmoxClient:
                 self.node.qemu(entity_id).config.put(description=notes)
             return True
         except Exception as e:
-            logger.error(f"Failed to set notes for {entity_type} {entity_id}: {e}")
+            if self._is_lock_error(e):
+                logger.warning(
+                    f"[{entity_type} {entity_id}] Skipping notes update: entity is locked ({e})"
+                )
+            else:
+                logger.error(f"Failed to set notes for {entity_type} {entity_id}: {e}")
             return False
 
     def get_all_lxc_metrics(self) -> dict:
@@ -257,6 +319,8 @@ class ProxmoxClient:
 
         try:
             lxcs = self.node.lxc.get()
+            self._last_raw_lxcs = lxcs
+            self._last_raw_ts = time.time()
             metrics_dict = {}
             for lxc in lxcs:
                 if lxc.get("status") != "running":
@@ -275,6 +339,7 @@ class ProxmoxClient:
                     "disk_write_bps": float(lxc.get("diskwrite", 0)),
                     "net_in_bps": float(lxc.get("netin", 0)),
                     "net_out_bps": float(lxc.get("netout", 0)),
+                    "lock": lxc.get("lock"),
                 }
             return metrics_dict
         except Exception as e:
@@ -313,6 +378,11 @@ class ProxmoxClient:
                 logger.info(log_msg)
                 return True
             except Exception as e:
+                if self._is_lock_error(e):
+                    logger.warning(
+                        f"[VM {vm_id}] Skipping update: VM is locked ({e})"
+                    )
+                    return False
                 logger.error(
                     f"Failed to update resources for VM {vm_id} (Attempt {attempt + 1}/{max_retries}): {e}"
                 )
@@ -330,9 +400,13 @@ class ProxmoxClient:
             return {}
         try:
             config = self.node.qemu(vm_id).config.get()
-            cpus = int(config.get("cores", 1))
-            ram_mb = int(config.get("memory", 512))
-            sockets = int(config.get("sockets", 1))
+            active_cores = int(config.get("cores", 1))
+            active_ram_mb = int(config.get("memory", 512))
+            active_sockets = int(config.get("sockets", 1))
+
+            cpus = active_cores
+            ram_mb = active_ram_mb
+            sockets = active_sockets
 
             # Query pending configuration changes if available
             try:
@@ -353,10 +427,14 @@ class ProxmoxClient:
                 )
 
             return {
-                "cores": cpus,       # cores per socket (from 'cores' config key)
+                "cores": cpus,       # cores per socket (from 'cores' or pending config key)
                 "ram_mb": ram_mb,
                 "sockets": sockets,
                 "total_vcpus": cpus * sockets,
+                "active_cores": active_cores,
+                "active_ram_mb": active_ram_mb,
+                "active_sockets": active_sockets,
+                "active_total_vcpus": active_cores * active_sockets,
             }
         except Exception as e:
             logger.error(f"Failed to fetch config for VM {vm_id}: {e}")
@@ -428,6 +506,8 @@ class ProxmoxClient:
         _empty = {
             "committed_cpus": 0,
             "committed_ram_mb": 0.0,
+            "running_committed_cpus": 0,
+            "running_committed_ram_mb": 0.0,
             "total_entity_count": 0,
             "stopped_entity_count": 0,
         }
@@ -436,35 +516,55 @@ class ProxmoxClient:
 
         total_cpus = 0
         total_ram_mb = 0.0
+        running_cpus = 0
+        running_ram_mb = 0.0
         total_count = 0
         stopped_count = 0
 
+        use_cache = (
+            self._last_raw_lxcs is not None
+            and self._last_raw_vms is not None
+            and (time.time() - self._last_raw_ts) < 5.0
+        )
+
         try:
-            lxcs = self.node.lxc.get()
+            lxcs = self._last_raw_lxcs if use_cache else self.node.lxc.get()
             for lxc in lxcs:
-                total_cpus += int(lxc.get("cpus", 0))
-                total_ram_mb += float(lxc.get("maxmem", 0) / (1024 * 1024))
+                cpus = int(lxc.get("cpus", 0))
+                ram_mb = float(lxc.get("maxmem", 0) / (1024 * 1024))
+                total_cpus += cpus
+                total_ram_mb += ram_mb
                 total_count += 1
-                if lxc.get("status") != "running":
+                if lxc.get("status") == "running":
+                    running_cpus += cpus
+                    running_ram_mb += ram_mb
+                else:
                     stopped_count += 1
         except Exception as e:
             logger.error(f"Failed to fetch committed LXC resources: {e}")
 
         try:
-            vms = self.node.qemu.get()
+            vms = self._last_raw_vms if use_cache else self.node.qemu.get()
             for vm in vms:
-                total_cpus += int(vm.get("cpus", 0))
-                total_ram_mb += float(vm.get("maxmem", 0) / (1024 * 1024))
+                cpus = int(vm.get("cpus", 0))
+                ram_mb = float(vm.get("maxmem", 0) / (1024 * 1024))
+                total_cpus += cpus
+                total_ram_mb += ram_mb
                 total_count += 1
-                if vm.get("status") != "running":
+                if vm.get("status") == "running":
+                    running_cpus += cpus
+                    running_ram_mb += ram_mb
+                else:
                     stopped_count += 1
         except Exception as e:
             logger.error(f"Failed to fetch committed VM resources: {e}")
 
         return {
-            "committed_cpus":       total_cpus,
-            "committed_ram_mb":     total_ram_mb,
-            "total_entity_count":   total_count,
+            "committed_cpus": total_cpus,
+            "committed_ram_mb": total_ram_mb,
+            "running_committed_cpus": running_cpus,
+            "running_committed_ram_mb": running_ram_mb,
+            "total_entity_count": total_count,
             "stopped_entity_count": stopped_count,
         }
 
@@ -477,6 +577,8 @@ class ProxmoxClient:
 
         try:
             vms = self.node.qemu.get()
+            self._last_raw_vms = vms
+            self._last_raw_ts = time.time()
             metrics_dict = {}
             for vm in vms:
                 if vm.get("status") != "running":
@@ -493,6 +595,7 @@ class ProxmoxClient:
                     "disk_write_bps": float(vm.get("diskwrite", 0)),
                     "net_in_bps": float(vm.get("netin", 0)),
                     "net_out_bps": float(vm.get("netout", 0)),
+                    "lock": vm.get("lock"),
                 }
             return metrics_dict
         except Exception as e:

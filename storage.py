@@ -10,8 +10,14 @@ logger = logging.getLogger("storage")
 
 
 def get_db_connection():
-    conn = sqlite3.connect(DATABASE_PATH)
+    conn = sqlite3.connect(DATABASE_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=10000")
+    except Exception:
+        pass
     return conn
 
 
@@ -361,6 +367,35 @@ def get_baselines() -> Dict[str, Dict]:
     return baselines
 
 
+_INSERT_PREDICTION_SQL = """
+    INSERT INTO prediction_logs (
+        lxc_id, timestamp, predicted_cpu, predicted_ram, predicted_swap,
+        pred_disk_read, pred_disk_write, pred_net_in, pred_net_out,
+        ctx_hour, ctx_dow, ctx_host_load_1m, ctx_host_load_5m,
+        ctx_cpu_overcommit, ctx_ram_overcommit, ctx_container_count,
+        ctx_ksm_sharing_mb, ctx_actual_cpu, ctx_actual_ram, ctx_actual_swap,
+        ctx_min_cpus, ctx_max_cpus, ctx_min_ram, ctx_max_ram
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+
+def log_predictions_batch(records: list):
+    """
+    Persists a batch of 24-element prediction_logs tuples in a single
+    SQLite transaction to eliminate per-entity commit overhead.
+    """
+    if not records:
+        return
+
+    conn = get_db_connection()
+    try:
+        conn.executemany(_INSERT_PREDICTION_SQL, records)
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def log_prediction(
     lxc_id: str,
     predicted_cpu: float,
@@ -391,94 +426,129 @@ def log_prediction(
     observed at the moment of prediction. This rich per-cycle snapshot lets future
     training runs use actual load_avg / overcommit data instead of placeholder zeros.
     """
-    conn = get_db_connection()
-    cursor = conn.cursor()
-
     current_time = time.time()
-    cursor.execute(
-        """
-        INSERT INTO prediction_logs (
-            lxc_id, timestamp, predicted_cpu, predicted_ram, predicted_swap,
-            pred_disk_read, pred_disk_write, pred_net_in, pred_net_out,
-            ctx_hour, ctx_dow, ctx_host_load_1m, ctx_host_load_5m,
-            ctx_cpu_overcommit, ctx_ram_overcommit, ctx_container_count,
-            ctx_ksm_sharing_mb, ctx_actual_cpu, ctx_actual_ram, ctx_actual_swap,
-            ctx_min_cpus, ctx_max_cpus, ctx_min_ram, ctx_max_ram
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """,
+    log_predictions_batch([
         (
             str(lxc_id), current_time, predicted_cpu, predicted_ram, predicted_swap,
             pred_disk_read, pred_disk_write, pred_net_in, pred_net_out,
             ctx_hour, ctx_dow, ctx_host_load_1m, ctx_host_load_5m,
             ctx_cpu_overcommit, ctx_ram_overcommit, ctx_container_count,
             ctx_ksm_sharing_mb, ctx_actual_cpu, ctx_actual_ram, ctx_actual_swap,
-            ctx_min_cpus, ctx_max_cpus, ctx_min_ram, ctx_max_ram
-        ),
-    )
-
-    conn.commit()
-    conn.close()
+            ctx_min_cpus, ctx_max_cpus, ctx_min_ram, ctx_max_ram,
+        )
+    ])
 
 
-def get_prediction_errors(entity_id: str, days: int = 14) -> dict:
+def get_recent_context_by_minute(entity_id: str, hours: int = 26) -> dict:
+    """
+    Returns per-minute logged host/entity context from ``prediction_logs`` over
+    the past ``hours`` hours, keyed by minute-aligned Unix timestamp.
+    """
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cutoff = time.time() - (hours * 3600)
+        cursor.execute(
+            """
+            SELECT timestamp, ctx_host_load_1m, ctx_host_load_5m, ctx_ksm_sharing_mb,
+                   ctx_cpu_overcommit, ctx_ram_overcommit, ctx_container_count,
+                   ctx_actual_swap
+            FROM prediction_logs
+            WHERE lxc_id = ? AND timestamp >= ?
+            ORDER BY timestamp ASC
+            """,
+            (str(entity_id), cutoff),
+        )
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
+
+    result = {}
+    for r in rows:
+        ts = int(r["timestamp"])
+        minute_ts = ts - (ts % 60)
+        result[minute_ts] = {
+            "load_avg_1m": float(r["ctx_host_load_1m"] or 0.0),
+            "load_avg_5m": float(r["ctx_host_load_5m"] or 0.0),
+            "ksm_sharing_mb": float(r["ctx_ksm_sharing_mb"] or 0.0),
+            "cpu_overcommit_ratio": float(r["ctx_cpu_overcommit"] or 0.0),
+            "ram_overcommit_ratio": float(r["ctx_ram_overcommit"] or 0.0),
+            "container_count": float(r["ctx_container_count"] or 0),
+            "swap_mb": float(r["ctx_actual_swap"] or 0.0),
+        }
+    return result
+
+
+def get_prediction_errors(
+    entity_id: str, days: int = 14, horizon_seconds: int = 120
+) -> dict:
     """
     Returns a per-minute-bucket error scale factor derived from the gap between
-    predictions and actual observed usage in ``prediction_logs``.
-
-    For each logged cycle where both a predicted value AND an actual reading
-    (``ctx_actual_cpu``, ``ctx_actual_ram``) are stored, this computes:
-
-        cpu_err  = |predicted_cpu  - ctx_actual_cpu|   (percentage points)
-        ram_err  = |predicted_ram  - ctx_actual_ram|   (MB)
+    predictions at time t and actual observed usage at t + horizon_seconds in
+    ``prediction_logs`` (falling back to t + 60s or t when future samples are missing).
 
     Both errors are normalised to [0, 1] over the window, summed, then
     mapped to a **penalty multiplier** in the range [1.0, 3.0]:
 
         penalty = 1.0 + 2.0 × norm_error    (so 0 error → 1×, max error → 3×)
 
-    The trainer multiplies the time-based sample weight for each training row
-    by the penalty for the nearest minute bucket, causing XGBoost to train
-    harder on time windows where it previously made large errors.
-
     Returns a ``{minute_timestamp: penalty_multiplier}`` dict. Returns an
     empty dict when no telemetry has been logged yet (day-one bootstrap).
     """
     conn = get_db_connection()
-    cursor = conn.cursor()
-    cutoff = time.time() - (days * 86400)
-    cursor.execute(
-        """
-        SELECT timestamp,
-               ABS(predicted_cpu - ctx_actual_cpu) AS cpu_err,
-               ABS(predicted_ram - ctx_actual_ram) AS ram_err
-        FROM prediction_logs
-        WHERE lxc_id = ?
-          AND timestamp >= ?
-          AND ctx_actual_cpu IS NOT NULL
-          AND ctx_actual_ram IS NOT NULL
-        ORDER BY timestamp
-        """,
-        (str(entity_id), cutoff),
-    )
-    rows = cursor.fetchall()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cutoff = time.time() - (days * 86400)
+        cursor.execute(
+            """
+            SELECT timestamp, predicted_cpu, predicted_ram,
+                   ctx_actual_cpu, ctx_actual_ram
+            FROM prediction_logs
+            WHERE lxc_id = ?
+              AND timestamp >= ?
+              AND ctx_actual_cpu IS NOT NULL
+              AND ctx_actual_ram IS NOT NULL
+            ORDER BY timestamp
+            """,
+            (str(entity_id), cutoff),
+        )
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
 
     if not rows:
         return {}
 
-    cpu_errors = [r["cpu_err"] or 0.0 for r in rows]
-    ram_errors = [r["ram_err"] or 0.0 for r in rows]
+    actuals_by_min = {}
+    for r in rows:
+        minute_ts = int(r["timestamp"]) - (int(r["timestamp"]) % 60)
+        actuals_by_min[minute_ts] = (
+            float(r["ctx_actual_cpu"] or 0.0),
+            float(r["ctx_actual_ram"] or 0.0),
+        )
+
+    minute_keys = []
+    cpu_errors = []
+    ram_errors = []
+    for r in rows:
+        minute_ts = int(r["timestamp"]) - (int(r["timestamp"]) % 60)
+        target_actual = (
+            actuals_by_min.get(minute_ts + horizon_seconds)
+            or actuals_by_min.get(minute_ts + 60)
+            or actuals_by_min.get(minute_ts)
+        )
+        act_cpu, act_ram = target_actual
+        cpu_errors.append(abs(float(r["predicted_cpu"] or 0.0) - act_cpu))
+        ram_errors.append(abs(float(r["predicted_ram"] or 0.0) - act_ram))
+        minute_keys.append(minute_ts)
 
     max_cpu = max(cpu_errors) or 1.0
     max_ram = max(ram_errors) or 1.0
 
     result = {}
-    for r, cpu_e, ram_e in zip(rows, cpu_errors, ram_errors):
+    for minute_ts, cpu_e, ram_e in zip(minute_keys, cpu_errors, ram_errors):
         norm = (cpu_e / max_cpu + ram_e / max_ram) / 2.0      # [0, 1]
         penalty = 1.0 + 2.0 * norm                             # [1.0, 3.0]
-        # Key by nearest minute bucket so it aligns with RRD timestamps
-        minute_ts = int(r["timestamp"]) - (int(r["timestamp"]) % 60)
         result[minute_ts] = max(result.get(minute_ts, 1.0), penalty)
 
     return result
@@ -489,82 +559,87 @@ def get_vm_rolling_peaks(entity_id: str, days: int = 14) -> dict:
     Returns rolling CPU and RAM statistics observed for a VM/LXC over the last
     ``days`` days from the prediction_logs telemetry table.
 
-    Uses the ``ctx_actual_cpu`` and ``ctx_actual_ram`` columns written by the live
-    daemon every cycle, so the peaks reflect what the entity *actually* used —
-    not just what the ML model predicted.
-
-    Returns both the raw peak AND smoothed statistics (P95, average) so the VM sizer
-    can blend them — a single spike from 13 days ago won't permanently over-provision
-    the VM until it ages out.
-
-    Returns:
-        {
-            "peak_cpu_pct": float,   # highest observed CPU%  (0 if no data)
-            "avg_cpu_pct":  float,   # mean CPU% over the window
-            "p95_cpu_pct":  float,   # 95th-percentile CPU% (smoothed spike proxy)
-            "peak_ram_mb":  float,   # highest observed RAM MB (0 if no data)
-            "sample_count": int,     # rows found; 0 means bootstrap from prediction peaks
-        }
+    Uses SQL aggregates + indexed OFFSET for P95 so callers do not pull 20k+ rows
+    into Python.
     """
     conn = get_db_connection()
-    cursor = conn.cursor()
-    cutoff = time.time() - (days * 86400)
+    try:
+        cursor = conn.cursor()
+        cutoff = time.time() - (days * 86400)
 
-    # Fetch all individual CPU readings so we can compute percentiles in Python.
-    # SQLite has no built-in PERCENTILE_CONT, so we pull the raw values.
-    cursor.execute(
-        """
-        SELECT ctx_actual_cpu, ctx_actual_ram
-        FROM prediction_logs
-        WHERE lxc_id = ? AND timestamp >= ?
-          AND ctx_actual_cpu IS NOT NULL
-          AND ctx_actual_ram IS NOT NULL
-        ORDER BY ctx_actual_cpu
-        """,
-        (str(entity_id), cutoff),
-    )
-    rows = cursor.fetchall()
-    conn.close()
+        cursor.execute(
+            """
+            SELECT COUNT(*) AS cnt,
+                   MAX(ctx_actual_cpu) AS peak_cpu,
+                   AVG(ctx_actual_cpu) AS avg_cpu,
+                   MAX(ctx_actual_ram) AS peak_ram
+            FROM prediction_logs
+            WHERE lxc_id = ? AND timestamp >= ?
+              AND ctx_actual_cpu IS NOT NULL
+              AND ctx_actual_ram IS NOT NULL
+            """,
+            (str(entity_id), cutoff),
+        )
+        agg = cursor.fetchone()
+        n = int(agg["cnt"] or 0) if agg else 0
+        if n == 0:
+            return {
+                "peak_cpu_pct": 0.0,
+                "avg_cpu_pct":  0.0,
+                "p95_cpu_pct":  0.0,
+                "peak_ram_mb":  0.0,
+                "sample_count": 0,
+            }
 
-    if not rows:
+        p95_offset = max(0, int(n * 0.95) - 1)
+        cursor.execute(
+            """
+            SELECT ctx_actual_cpu
+            FROM prediction_logs
+            WHERE lxc_id = ? AND timestamp >= ?
+              AND ctx_actual_cpu IS NOT NULL
+              AND ctx_actual_ram IS NOT NULL
+            ORDER BY ctx_actual_cpu ASC
+            LIMIT 1 OFFSET ?
+            """,
+            (str(entity_id), cutoff, p95_offset),
+        )
+        p95_row = cursor.fetchone()
+        p95_cpu = float(p95_row["ctx_actual_cpu"] or 0.0) if p95_row else float(agg["peak_cpu"] or 0.0)
+
         return {
-            "peak_cpu_pct": 0.0,
-            "avg_cpu_pct":  0.0,
-            "p95_cpu_pct":  0.0,
-            "peak_ram_mb":  0.0,
-            "sample_count": 0,
+            "peak_cpu_pct": float(agg["peak_cpu"] or 0.0),
+            "avg_cpu_pct":  float(agg["avg_cpu"] or 0.0),
+            "p95_cpu_pct":  p95_cpu,
+            "peak_ram_mb":  float(agg["peak_ram"] or 0.0),
+            "sample_count": n,
         }
-
-    cpu_values = [float(r["ctx_actual_cpu"] or 0.0) for r in rows]
-    ram_values = [float(r["ctx_actual_ram"] or 0.0) for r in rows]
-
-    # Rows are already sorted ascending by ctx_actual_cpu (ORDER BY above)
-    n = len(cpu_values)
-    p95_index = max(0, int(n * 0.95) - 1)  # 0-indexed into sorted list
-
-    return {
-        "peak_cpu_pct": float(cpu_values[-1]),                        # max
-        "avg_cpu_pct":  float(sum(cpu_values) / n),                   # mean
-        "p95_cpu_pct":  float(cpu_values[p95_index]),                  # 95th pct
-        "peak_ram_mb":  float(max(ram_values)),
-        "sample_count": n,
-    }
+    finally:
+        conn.close()
 
 
 def cleanup_prediction_logs(retention_days=14):
     """
     Prunes prediction logs older than the retention period to stop the SQLite file
-    from growing forever. Defaults to 14 days, offering plenty of time for weekly training.
+    from growing forever. Reclaims dead pages with WAL checkpoint + VACUUM when
+    significant deletions or freelist pages accumulate.
     """
     conn = get_db_connection()
-    cursor = conn.cursor()
+    try:
+        cursor = conn.cursor()
 
-    cutoff_time = time.time() - (retention_days * 86400)
-    cursor.execute("DELETE FROM prediction_logs WHERE timestamp < ?", (cutoff_time,))
-    deleted = cursor.rowcount
+        cutoff_time = time.time() - (retention_days * 86400)
+        cursor.execute("DELETE FROM prediction_logs WHERE timestamp < ?", (cutoff_time,))
+        deleted = cursor.rowcount
+        conn.commit()
 
-    conn.commit()
-    conn.close()
+        freelist_row = cursor.execute("PRAGMA freelist_count").fetchone()
+        freelist_count = int(freelist_row[0]) if freelist_row else 0
+        if deleted >= 1000 or freelist_count > 1000:
+            cursor.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            cursor.execute("VACUUM")
+    finally:
+        conn.close()
 
     if deleted > 0:
         logger.debug(f"Pruned {deleted} old reinforcement learning logs.")
