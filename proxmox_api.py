@@ -576,7 +576,12 @@ class ProxmoxClient:
             return {}
 
         try:
-            vms = self.node.qemu.get()
+            # Request full=1 so Proxmox reports guest-adjusted balloon `mem`
+            # matching rrddata rather than host QEMU RSS (`memhost`).
+            try:
+                vms = self.node.qemu.get(full=1)
+            except TypeError:
+                vms = self.node.qemu.get()
             self._last_raw_vms = vms
             self._last_raw_ts = time.time()
             metrics_dict = {}

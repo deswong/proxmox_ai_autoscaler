@@ -618,28 +618,36 @@ def get_vm_rolling_peaks(entity_id: str, days: int = 14) -> dict:
         conn.close()
 
 
-def cleanup_prediction_logs(retention_days=14):
+def cleanup_prediction_logs(retention_days=14, scale_event_retention_days=90):
     """
-    Prunes prediction logs older than the retention period to stop the SQLite file
-    from growing forever. Reclaims dead pages with WAL checkpoint + VACUUM when
-    significant deletions or freelist pages accumulate.
+    Prunes prediction logs and scale events older than their retention periods
+    to stop the SQLite file from growing forever. Reclaims dead pages with WAL
+    checkpoint + VACUUM when significant deletions or freelist pages accumulate.
     """
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
 
-        cutoff_time = time.time() - (retention_days * 86400)
-        cursor.execute("DELETE FROM prediction_logs WHERE timestamp < ?", (cutoff_time,))
-        deleted = cursor.rowcount
+        pred_cutoff = time.time() - (retention_days * 86400)
+        cursor.execute("DELETE FROM prediction_logs WHERE timestamp < ?", (pred_cutoff,))
+        deleted_preds = max(cursor.rowcount, 0)
+
+        event_cutoff = time.time() - (scale_event_retention_days * 86400)
+        cursor.execute("DELETE FROM scale_events WHERE timestamp < ?", (event_cutoff,))
+        deleted_events = max(cursor.rowcount, 0)
+
         conn.commit()
+        total_deleted = deleted_preds + deleted_events
 
         freelist_row = cursor.execute("PRAGMA freelist_count").fetchone()
         freelist_count = int(freelist_row[0]) if freelist_row else 0
-        if deleted >= 1000 or freelist_count > 1000:
+        if total_deleted >= 1000 or freelist_count > 1000:
             cursor.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             cursor.execute("VACUUM")
     finally:
         conn.close()
 
-    if deleted > 0:
-        logger.debug(f"Pruned {deleted} old reinforcement learning logs.")
+    if deleted_preds > 0 or deleted_events > 0:
+        logger.debug(
+            f"Pruned {deleted_preds} old prediction logs and {deleted_events} old scale events."
+        )

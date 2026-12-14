@@ -4,7 +4,8 @@ import logging
 import logging.handlers
 from dotenv import load_dotenv
 
-load_dotenv()
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 LOG_FILE_PATH = "/var/log/proxmox_ai_autoscaler.log"
 LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
@@ -157,5 +158,10 @@ EXCLUDED_LXCS = [x.strip() for x in _excluded_lxc_str.split(",") if x.strip()]
 _excluded_vm_str = os.getenv("EXCLUDED_VMS", "")
 EXCLUDED_VMS = [x.strip() for x in _excluded_vm_str.split(",") if x.strip()]
 
-DATABASE_PATH = os.getenv("DATABASE_PATH", "autoscaler.db")
+_raw_db_path = os.getenv("DATABASE_PATH", "autoscaler.db")
+DATABASE_PATH = (
+    _raw_db_path
+    if os.path.isabs(_raw_db_path)
+    else os.path.join(BASE_DIR, _raw_db_path)
+)
 POLL_INTERVAL_SECONDS = 60

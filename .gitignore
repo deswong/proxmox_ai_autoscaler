@@ -73,3 +73,10 @@ coverage.xml
 .hypothesis/
 .pytest_cache/
 cover/
+
+# Trained per-host ML models
+models/*.lgb
+models/*.json
+
+# Upgrade env backups
+.env*.bak

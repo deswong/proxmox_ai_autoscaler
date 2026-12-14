@@ -66,10 +66,18 @@ def _is_contiguous_window(window_slice: list, max_gap_sec: int = 180) -> bool:
     return True
 
 
+MIN_BOOST_ROUNDS = 50
+MAX_BOOST_ROUNDS = 150
+
+
 def _train_regressor(X_matrix, y_target, sample_weights, categorical_features):
     """
-    Trains a regularised LightGBM GBDT regressor with chronological early
-    stopping when >= 100 samples are available.
+    Trains a regularised LightGBM GBDT regressor.
+
+    When >= 100 samples are available, uses a chronological 85/15 split with
+    early stopping solely to select the boosting round count (floored at
+    MIN_BOOST_ROUNDS), then refits on 100% of samples so recent workload shifts
+    in the trailing 15% are learned instead of truncated out of leaf bounds.
     """
     lgb_params = {
         "objective": "regression",
@@ -87,39 +95,51 @@ def _train_regressor(X_matrix, y_target, sample_weights, categorical_features):
         "verbose": -1,
     }
     n_samples = len(X_matrix)
+    weights = sample_weights
+    if weights is not None and len(weights) > 0:
+        weights_arr = np.asarray(weights, dtype=float)
+        mean_w = float(np.mean(weights_arr))
+        if mean_w > 0:
+            weights = weights_arr / mean_w
+
+    num_rounds = 80
     if n_samples >= 100:
         split_idx = max(1, int(n_samples * 0.85))
         ds_train = lgb.Dataset(
             X_matrix[:split_idx],
             label=y_target[:split_idx],
-            weight=sample_weights[:split_idx],
+            weight=weights[:split_idx] if weights is not None else None,
             categorical_feature=categorical_features,
             free_raw_data=True,
         )
         ds_val = lgb.Dataset(
             X_matrix[split_idx:],
             label=y_target[split_idx:],
-            weight=sample_weights[split_idx:],
+            weight=weights[split_idx:] if weights is not None else None,
             categorical_feature=categorical_features,
             reference=ds_train,
             free_raw_data=True,
         )
-        return lgb.train(
+        val_model = lgb.train(
             lgb_params,
             ds_train,
-            num_boost_round=150,
+            num_boost_round=MAX_BOOST_ROUNDS,
             valid_sets=[ds_val],
             callbacks=[lgb.early_stopping(stopping_rounds=20, verbose=False)],
+        )
+        num_rounds = min(
+            max(int(val_model.best_iteration or 0), MIN_BOOST_ROUNDS),
+            MAX_BOOST_ROUNDS,
         )
 
     ds_all = lgb.Dataset(
         X_matrix,
         label=y_target,
-        weight=sample_weights,
+        weight=weights,
         categorical_feature=categorical_features,
         free_raw_data=True,
     )
-    return lgb.train(lgb_params, ds_all, num_boost_round=80)
+    return lgb.train(lgb_params, ds_all, num_boost_round=num_rounds)
 
 
 def train_for_entity(
@@ -289,7 +309,7 @@ def train_for_entity(
         error_multipliers[i] = penalty
 
     sample_weights = time_weights * error_multipliers
-    sample_weights /= sample_weights.sum()  # normalise so weights sum to 1
+    sample_weights /= sample_weights.mean()  # normalise to mean 1.0 so LightGBM reg_lambda/hessian scales with sample count
 
     if error_penalties:
         boosted = int((error_multipliers > 1.05).sum())

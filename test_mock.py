@@ -1658,6 +1658,166 @@ def test_initial_allocation_cached_in_memory():
     assert px.note_calls == 1, f"Expected 1 API call with cache, got {px.note_calls}"
 
 
+def test_train_regressor_refits_full_dataset_after_regime_shift():
+    """_train_regressor must refit on 100% of samples so trailing regime shifts are learned."""
+    # pylint: disable=protected-access
+    import numpy as np
+    import train_models
+
+    rng = np.random.default_rng(42)
+    n_samples = 200
+    split_idx = int(n_samples * 0.85)  # 170 (30 samples in trailing regime >= min_child_samples)
+
+    X = rng.normal(loc=0.0, scale=0.1, size=(n_samples, 108))
+    X[:, 100] = 12.0  # hour_of_day categorical
+    X[:, 101] = 1.0   # day_of_week categorical
+    # Make RAM history feature [1] & last-step feature [85] clearly distinguish the regime
+    X[:split_idx, 1] = 700.0
+    X[:split_idx, 85] = 700.0
+    X[split_idx:, 1] = 4300.0
+    X[split_idx:, 85] = 4300.0
+
+    y = np.array([700.0] * split_idx + [4300.0] * (n_samples - split_idx))
+    weights = np.exp(np.linspace(0, 3, n_samples))
+    weights /= weights.sum()
+
+    model = train_models._train_regressor(X, y, weights, [100, 101])
+    assert model.num_trees() >= train_models.MIN_BOOST_ROUNDS, (
+        f"Expected at least {train_models.MIN_BOOST_ROUNDS} trees, got {model.num_trees()}"
+    )
+    pred = float(model.predict(X[-1:])[0])
+    assert pred > 3500.0, (
+        f"Expected refitted model to predict trailing 4300 MB regime (>3500), got {pred:.1f}"
+    )
+
+
+def test_vm_metrics_uses_full_flag_for_balloon_mem():
+    """get_all_vm_metrics must pass full=1 to qemu.get and fall back to get() on TypeError."""
+    # pylint: disable=protected-access
+    from proxmox_api import ProxmoxClient
+
+    class FakeQemu:
+        def __init__(self, reject_full=False):
+            self.calls = []
+            self.reject_full = reject_full
+
+        def get(self, **kwargs):
+            self.calls.append(kwargs)
+            if self.reject_full and "full" in kwargs:
+                raise TypeError("unexpected keyword argument 'full'")
+            return [{
+                "vmid": 105,
+                "status": "running",
+                "cpu": 0.32,
+                "cpus": 4,
+                "mem": 3500 * 1024 * 1024,
+                "maxmem": 14336 * 1024 * 1024,
+                "uptime": 1000,
+                "diskread": 0,
+                "diskwrite": 0,
+                "netin": 0,
+                "netout": 0,
+            }]
+
+    class FakeNode:
+        def __init__(self, reject_full=False):
+            self.qemu = FakeQemu(reject_full=reject_full)
+
+    client = ProxmoxClient.__new__(ProxmoxClient)
+    client.proxmox = True
+    client._last_raw_lxcs = None
+    client._last_raw_vms = None
+    client._last_raw_ts = 0.0
+    client.node = FakeNode(reject_full=False)
+
+    metrics = client.get_all_vm_metrics()
+    assert client.node.qemu.calls == [{"full": 1}], f"Expected full=1 call, got {client.node.qemu.calls}"
+    assert abs(metrics["105"]["ram_usage_mb"] - 3500.0) < 0.1
+
+    client.node = FakeNode(reject_full=True)
+    metrics_fallback = client.get_all_vm_metrics()
+    assert client.node.qemu.calls == [{"full": 1}, {}]
+    assert abs(metrics_fallback["105"]["ram_usage_mb"] - 3500.0) < 0.1
+
+
+def test_cleanup_prunes_old_scale_events():
+    """cleanup_prediction_logs must prune scale_events older than scale_event_retention_days."""
+    import sqlite3 as _sq
+    import storage as st
+    import config
+
+    with tempfile.TemporaryDirectory() as tmp:
+        orig_st_db = st.DATABASE_PATH
+        orig_cfg_db = config.DATABASE_PATH
+        orig_conn = st.get_db_connection
+        test_db = os.path.join(tmp, "cleanup_test.db")
+        config.DATABASE_PATH = test_db
+        st.DATABASE_PATH = test_db
+
+        def _tmp_conn():
+            c = _sq.connect(test_db, timeout=30.0)
+            c.row_factory = _sq.Row
+            return c
+
+        st.get_db_connection = _tmp_conn
+        try:
+            st.init_db()
+            now = time.time()
+            c = _tmp_conn()
+            try:
+                c.execute(
+                    """
+                    INSERT INTO scale_events
+                        (timestamp, entity_id, entity_type, action, trigger,
+                         cpus_before, cpus_after, ram_before_mb, ram_after_mb,
+                         swap_before_mb, swap_after_mb, cpu_delta, ram_delta_mb)
+                    VALUES (?, '105', 'VM', 'vm_pending_config', 'vm_pending_config',
+                            1, 2, 1024, 1024, 0, 0, 1, 0)
+                    """,
+                    (now - 120 * 86400,),
+                )
+                c.execute(
+                    """
+                    INSERT INTO scale_events
+                        (timestamp, entity_id, entity_type, action, trigger,
+                         cpus_before, cpus_after, ram_before_mb, ram_after_mb,
+                         swap_before_mb, swap_after_mb, cpu_delta, ram_delta_mb)
+                    VALUES (?, '109', 'LXC', 'scale_up', 'prediction',
+                            4, 4, 6144, 6208, 2048, 2048, 0, 64)
+                    """,
+                    (now - 86400,),
+                )
+                c.commit()
+            finally:
+                c.close()
+
+            st.cleanup_prediction_logs(retention_days=14, scale_event_retention_days=90)
+            c = _tmp_conn()
+            try:
+                rows = c.execute("SELECT entity_id FROM scale_events").fetchall()
+            finally:
+                c.close()
+            assert [r["entity_id"] for r in rows] == ["109"], (
+                f"Expected only recent event '109' to remain, got {[r['entity_id'] for r in rows]}"
+            )
+        finally:
+            st.get_db_connection = orig_conn
+            st.DATABASE_PATH = orig_st_db
+            config.DATABASE_PATH = orig_cfg_db
+
+
+def test_database_path_is_absolute():
+    """config.DATABASE_PATH must resolve relative paths to an absolute path under config.BASE_DIR."""
+    import config
+
+    assert os.path.isabs(config.DATABASE_PATH), (
+        f"Expected absolute DATABASE_PATH, got {config.DATABASE_PATH}"
+    )
+    assert config.DATABASE_PATH.startswith(config.BASE_DIR), (
+        f"Expected DATABASE_PATH under {config.BASE_DIR}, got {config.DATABASE_PATH}"
+    )
+
+
 if __name__ == "__main__":
     print("Running Mock AI Predictor Tests...")
     test_scale_event_logging()
@@ -1697,4 +1857,8 @@ if __name__ == "__main__":
     test_storage_wal_batch_peaks_and_horizon_errors()
     test_train_models_uses_1min_day_timeframe()
     test_initial_allocation_cached_in_memory()
+    test_train_regressor_refits_full_dataset_after_regime_shift()
+    test_vm_metrics_uses_full_flag_for_balloon_mem()
+    test_cleanup_prunes_old_scale_events()
+    test_database_path_is_absolute()
     print("All mock tests passed!")
