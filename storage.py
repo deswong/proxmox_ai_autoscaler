@@ -1,3 +1,4 @@
+import math
 import sqlite3
 import time
 import logging
@@ -104,6 +105,25 @@ def init_db():
     cursor.execute("""
         CREATE INDEX IF NOT EXISTS idx_scale_entity_time
         ON scale_events(entity_id, timestamp)
+    """)
+
+    # excluded_observations: shadow telemetry for blacklisted LXCs/VMs (read-only advisory)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS excluded_observations (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp        REAL    NOT NULL,
+            entity_id        TEXT    NOT NULL,
+            entity_type      TEXT    NOT NULL,
+            allocated_cpus   INTEGER NOT NULL,
+            allocated_ram_mb REAL    NOT NULL,
+            cpu_percent      REAL    NOT NULL,
+            ram_usage_mb     REAL    NOT NULL,
+            swap_mb          REAL    DEFAULT 0.0
+        )
+    """)
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_excl_obs_entity_time
+        ON excluded_observations(entity_type, entity_id, timestamp)
     """)
 
     conn.commit()
@@ -284,6 +304,7 @@ def get_performance_summary(days: int = 1) -> dict:
             "potential_cpu_cores_delta": round(potential_cpu, 2),
         },
         "prediction_accuracy": accuracy,
+        "excluded_opportunities": get_excluded_optimization_opportunities(days=days),
     }
 
 
@@ -618,11 +639,224 @@ def get_vm_rolling_peaks(entity_id: str, days: int = 14) -> dict:
         conn.close()
 
 
+_INSERT_EXCLUDED_OBS_SQL = """
+    INSERT INTO excluded_observations (
+        timestamp, entity_id, entity_type,
+        allocated_cpus, allocated_ram_mb,
+        cpu_percent, ram_usage_mb, swap_mb
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+
+def log_excluded_observations_batch(records: list):
+    """Persists read-only shadow telemetry for excluded LXCs/VMs in one transaction."""
+    if not records:
+        return
+
+    conn = get_db_connection()
+    try:
+        conn.executemany(_INSERT_EXCLUDED_OBS_SQL, records)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _assess_excluded_entity(
+    entity_type: str,
+    entity_id: str,
+    stats: dict,
+) -> dict:
+    """Computes shadow sizing recommendations and optimization assessment for an excluded guest."""
+    alloc_cpus = int(stats["allocated_cpus"])
+    alloc_ram = float(stats["allocated_ram_mb"])
+    avg_cpu = float(stats["avg_cpu_pct"])
+    p95_cpu = float(stats["p95_cpu_pct"])
+    peak_cpu = float(stats["peak_cpu_pct"])
+    peak_ram = float(stats["peak_ram_mb"])
+    peak_swap = float(stats["peak_swap_mb"])
+    samples = int(stats["samples"])
+
+    raw_rec_ram = int(peak_ram * 1.30)
+    if entity_type == "LXC" and peak_swap > 5.0:
+        raw_rec_ram = max(raw_rec_ram, int(peak_ram + peak_swap + 128))
+    floor_ram = 128 if entity_type == "LXC" else 1024
+    rec_ram = max(floor_ram, ((raw_rec_ram + 63) // 64) * 64)
+
+    cpu_basis = 0.50 * p95_cpu + 0.30 * avg_cpu + 0.20 * peak_cpu
+    rec_cpus = max(
+        1,
+        math.ceil((min(cpu_basis, 100.0) / 100.0) * alloc_cpus * 1.20),
+    )
+
+    ram_saved_mb = round(alloc_ram - rec_ram, 1)
+    cpu_saved = int(alloc_cpus - rec_cpus)
+    ram_pct = (peak_ram / alloc_ram * 100.0) if alloc_ram > 0 else 0.0
+
+    if (
+        (alloc_ram > 0 and peak_ram >= alloc_ram * 0.85)
+        or p95_cpu >= 80.0
+        or rec_ram > alloc_ram + 128
+        or rec_cpus > alloc_cpus
+    ):
+        assessment = "underprovisioned"
+        would_help = True
+    elif (
+        (ram_saved_mb >= 256 and ram_saved_mb / max(alloc_ram, 1.0) >= 0.20)
+        or (cpu_saved >= 1 and p95_cpu < 35.0)
+    ):
+        assessment = "overprovisioned"
+        would_help = True
+    else:
+        assessment = "well_sized"
+        would_help = False
+
+    reason = f"Peak RAM {peak_ram:.0f}/{alloc_ram:.0f} MB ({ram_pct:.0f}%), P95 CPU {p95_cpu:.1f}%"
+    if entity_type == "LXC" and peak_swap > 5.0:
+        reason += f", peak swap {peak_swap:.0f} MB"
+
+    return {
+        "entity_id": entity_id,
+        "entity_type": entity_type,
+        "samples": samples,
+        "allocated_cpus": alloc_cpus,
+        "allocated_ram_mb": round(alloc_ram, 1),
+        "avg_cpu_pct": round(avg_cpu, 1),
+        "p95_cpu_pct": round(p95_cpu, 1),
+        "peak_cpu_pct": round(peak_cpu, 1),
+        "avg_ram_mb": round(float(stats["avg_ram_mb"]), 1),
+        "p95_ram_mb": round(float(stats["p95_ram_mb"]), 1),
+        "peak_ram_mb": round(peak_ram, 1),
+        "peak_swap_mb": round(peak_swap, 1),
+        "recommended_cpus": rec_cpus,
+        "recommended_ram_mb": rec_ram,
+        "potential_ram_saved_mb": ram_saved_mb,
+        "potential_cpu_saved": cpu_saved,
+        "assessment": assessment,
+        "would_help": would_help,
+        "low_confidence": samples < 60,
+        "reason": reason,
+    }
+
+
+def get_excluded_optimization_opportunities(days: int = 1) -> dict:
+    """
+    Analyzes shadow observations for excluded LXCs and VMs over the last ``days`` days
+    and reports whether enabling autoscaling would likely reclaim idle resources or add
+    needed headroom. Read-only; never modifies any entity.
+    """
+    cutoff = time.time() - (days * 86400)
+    conn = get_db_connection()
+    entities = []
+    try:
+        cursor = conn.cursor()
+        pairs = cursor.execute(
+            """
+            SELECT DISTINCT entity_type, entity_id
+            FROM excluded_observations
+            WHERE timestamp >= ?
+            """,
+            (cutoff,),
+        ).fetchall()
+
+        for pair in pairs:
+            etype = pair["entity_type"]
+            eid = pair["entity_id"]
+            agg = cursor.execute(
+                """
+                SELECT COUNT(*) AS cnt,
+                       AVG(cpu_percent) AS avg_cpu,
+                       MAX(cpu_percent) AS peak_cpu,
+                       AVG(ram_usage_mb) AS avg_ram,
+                       MAX(ram_usage_mb) AS peak_ram,
+                       MAX(swap_mb) AS peak_swap
+                FROM excluded_observations
+                WHERE entity_type = ? AND entity_id = ? AND timestamp >= ?
+                """,
+                (etype, eid, cutoff),
+            ).fetchone()
+            n = int(agg["cnt"] or 0) if agg else 0
+            if n == 0:
+                continue
+
+            latest = cursor.execute(
+                """
+                SELECT allocated_cpus, allocated_ram_mb
+                FROM excluded_observations
+                WHERE entity_type = ? AND entity_id = ? AND timestamp >= ?
+                ORDER BY timestamp DESC
+                LIMIT 1
+                """,
+                (etype, eid, cutoff),
+            ).fetchone()
+            p95_offset = max(0, int(n * 0.95) - 1)
+            p95_cpu_row = cursor.execute(
+                """
+                SELECT cpu_percent
+                FROM excluded_observations
+                WHERE entity_type = ? AND entity_id = ? AND timestamp >= ?
+                ORDER BY cpu_percent ASC
+                LIMIT 1 OFFSET ?
+                """,
+                (etype, eid, cutoff, p95_offset),
+            ).fetchone()
+            p95_ram_row = cursor.execute(
+                """
+                SELECT ram_usage_mb
+                FROM excluded_observations
+                WHERE entity_type = ? AND entity_id = ? AND timestamp >= ?
+                ORDER BY ram_usage_mb ASC
+                LIMIT 1 OFFSET ?
+                """,
+                (etype, eid, cutoff, p95_offset),
+            ).fetchone()
+
+            stats = {
+                "samples": n,
+                "allocated_cpus": latest["allocated_cpus"],
+                "allocated_ram_mb": latest["allocated_ram_mb"],
+                "avg_cpu_pct": agg["avg_cpu"] or 0.0,
+                "peak_cpu_pct": agg["peak_cpu"] or 0.0,
+                "p95_cpu_pct": p95_cpu_row["cpu_percent"] if p95_cpu_row else (agg["peak_cpu"] or 0.0),
+                "avg_ram_mb": agg["avg_ram"] or 0.0,
+                "peak_ram_mb": agg["peak_ram"] or 0.0,
+                "p95_ram_mb": p95_ram_row["ram_usage_mb"] if p95_ram_row else (agg["peak_ram"] or 0.0),
+                "peak_swap_mb": agg["peak_swap"] or 0.0,
+            }
+            entities.append(_assess_excluded_entity(etype, eid, stats))
+    finally:
+        conn.close()
+
+    entities.sort(
+        key=lambda e: (not e["would_help"], -abs(e["potential_ram_saved_mb"]), e["entity_type"], e["entity_id"])
+    )
+    return {
+        "entities": entities,
+        "helpful_count": sum(1 for e in entities if e["would_help"]),
+        "overprovisioned_count": sum(1 for e in entities if e["assessment"] == "overprovisioned"),
+        "underprovisioned_count": sum(1 for e in entities if e["assessment"] == "underprovisioned"),
+        "total_reclaimable_ram_mb": round(
+            sum(
+                e["potential_ram_saved_mb"]
+                for e in entities
+                if e["potential_ram_saved_mb"] > 0 and e["assessment"] == "overprovisioned"
+            ),
+            1,
+        ),
+        "total_reclaimable_cpus": sum(
+            e["potential_cpu_saved"]
+            for e in entities
+            if e["potential_cpu_saved"] > 0 and e["assessment"] == "overprovisioned"
+        ),
+    }
+
+
 def cleanup_prediction_logs(retention_days=14, scale_event_retention_days=90):
     """
-    Prunes prediction logs and scale events older than their retention periods
-    to stop the SQLite file from growing forever. Reclaims dead pages with WAL
-    checkpoint + VACUUM when significant deletions or freelist pages accumulate.
+    Prunes prediction logs, excluded shadow observations, and scale events older
+    than their retention periods to stop the SQLite file from growing forever.
+    Reclaims dead pages with WAL checkpoint + VACUUM when significant deletions
+    or freelist pages accumulate.
     """
     conn = get_db_connection()
     try:
@@ -632,12 +866,15 @@ def cleanup_prediction_logs(retention_days=14, scale_event_retention_days=90):
         cursor.execute("DELETE FROM prediction_logs WHERE timestamp < ?", (pred_cutoff,))
         deleted_preds = max(cursor.rowcount, 0)
 
+        cursor.execute("DELETE FROM excluded_observations WHERE timestamp < ?", (pred_cutoff,))
+        deleted_excl = max(cursor.rowcount, 0)
+
         event_cutoff = time.time() - (scale_event_retention_days * 86400)
         cursor.execute("DELETE FROM scale_events WHERE timestamp < ?", (event_cutoff,))
         deleted_events = max(cursor.rowcount, 0)
 
         conn.commit()
-        total_deleted = deleted_preds + deleted_events
+        total_deleted = deleted_preds + deleted_excl + deleted_events
 
         freelist_row = cursor.execute("PRAGMA freelist_count").fetchone()
         freelist_count = int(freelist_row[0]) if freelist_row else 0
@@ -647,7 +884,8 @@ def cleanup_prediction_logs(retention_days=14, scale_event_retention_days=90):
     finally:
         conn.close()
 
-    if deleted_preds > 0 or deleted_events > 0:
+    if deleted_preds > 0 or deleted_excl > 0 or deleted_events > 0:
         logger.debug(
-            f"Pruned {deleted_preds} old prediction logs and {deleted_events} old scale events."
+            f"Pruned {deleted_preds} old prediction logs, "
+            f"{deleted_excl} excluded observations, and {deleted_events} old scale events."
         )

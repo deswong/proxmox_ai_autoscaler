@@ -156,6 +156,45 @@ def log_prediction(entity_id, predicted_usage, current_metrics, baseline, host_m
     ])
 
 
+def build_excluded_observation(entity_id, entity_type, current_metrics, ts=None) -> tuple:
+    """Builds an 8-element read-only telemetry tuple for an excluded LXC/VM."""
+    return (
+        ts if ts is not None else time.time(),
+        str(entity_id),
+        entity_type,
+        int(current_metrics.get("allocated_cpus", 1)),
+        float(current_metrics.get("allocated_ram_mb", 0.0)),
+        float(current_metrics.get("cpu_percent", 0.0)),
+        float(current_metrics.get("ram_usage_mb", 0.0)),
+        float(current_metrics.get("swap_mb", 0.0)) if entity_type == "LXC" else 0.0,
+    )
+
+
+def _record_excluded_observation(entity_id, entity_type, current_metrics, excluded_batch):
+    """Logs skip message and queues a shadow telemetry row once past boot grace."""
+    logger.debug(
+        f"[{entity_type} {entity_id}] Skipping "
+        f"(Listed in EXCLUDED_{entity_type}S blacklist)."
+    )
+    if current_metrics.get("uptime", 0) >= MIN_UPTIME_SECONDS:
+        excluded_batch.append(
+            build_excluded_observation(entity_id, entity_type, current_metrics)
+        )
+
+
+def _flush_cycle_batches(prediction_batch, excluded_batch):
+    """Persists prediction and excluded shadow telemetry batches for the cycle."""
+    for label, batch, writer in (
+        ("predictions for reinforcement learning", prediction_batch, storage.log_predictions_batch),
+        ("excluded entity observations", excluded_batch, storage.log_excluded_observations_batch),
+    ):
+        if batch:
+            try:
+                writer(batch)
+            except Exception as db_err:
+                logger.warning(f"Failed to batch-log {label}: {db_err}")
+
+
 def process_entity(
     px_client, predictor, scaler, entity_id, entity_type,
     current_metrics, explicit_baselines, host_metrics, now,
@@ -304,6 +343,7 @@ def run():
         cycle_start_time = time.time()
         check_vm_pending = cycle_count % max(1, VM_PENDING_CHECK_INTERVAL_CYCLES) == 0
         prediction_batch = []
+        excluded_batch = []
 
         try:
             # Re-fetch explicit baselines (from .env/DB)
@@ -328,9 +368,8 @@ def run():
             for entity_type, metrics_by_id, excluded in work:
                 for entity_id, current_metrics in metrics_by_id.items():
                     if entity_id in excluded:
-                        logger.debug(
-                            f"[{entity_type} {entity_id}] Skipping "
-                            f"(Listed in EXCLUDED_{entity_type}S blacklist)."
+                        _record_excluded_observation(
+                            entity_id, entity_type, current_metrics, excluded_batch
                         )
                         continue
                     try:
@@ -347,13 +386,7 @@ def run():
                             exc_info=True,
                         )
 
-            if prediction_batch:
-                try:
-                    storage.log_predictions_batch(prediction_batch)
-                except Exception as db_err:
-                    logger.warning(
-                        f"Failed to batch-log predictions for reinforcement learning: {db_err}"
-                    )
+            _flush_cycle_batches(prediction_batch, excluded_batch)
         except Exception as e:
             # A transient failure (e.g. SQLite locked by the nightly trainer) must not
             # kill the daemon — log it and retry on the next cycle.

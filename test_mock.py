@@ -2994,6 +2994,198 @@ def test_proxmox_validation_edge_cases_comprehensive():
         config.MAX_RAM_OVERCOMMIT_RATIO = orig_overcommit
 
 
+def test_excluded_entity_tracking_and_optimization_opportunities():
+    """Verify shadow observation logging, classification, zero prediction/scale pollution, and retention."""
+    import sqlite3 as _sq
+    import config
+    import main
+    import storage as st
+
+    with tempfile.TemporaryDirectory() as tmp:
+        orig_st_db = st.DATABASE_PATH
+        orig_cfg_db = config.DATABASE_PATH
+        orig_conn = st.get_db_connection
+        test_db = os.path.join(tmp, "excluded.db")
+        config.DATABASE_PATH = test_db
+        st.DATABASE_PATH = test_db
+
+        def _tmp_conn():
+            c = _sq.connect(test_db, timeout=30.0)
+            c.row_factory = _sq.Row
+            return c
+
+        st.get_db_connection = _tmp_conn
+        try:
+            st.init_db()
+            now = time.time()
+            batch = []
+
+            # 70 samples each for overprovisioned LXC 111, underprovisioned VM 112, well-sized LXC 104
+            for k in range(70):
+                ts = now - (70 - k) * 60
+                batch.append(main.build_excluded_observation(
+                    "111", "LXC",
+                    {"allocated_cpus": 4, "allocated_ram_mb": 8192.0, "cpu_percent": 2.0, "ram_usage_mb": 1000.0, "swap_mb": 50.0},
+                    ts=ts,
+                ))
+                batch.append(main.build_excluded_observation(
+                    "112", "VM",
+                    {"allocated_cpus": 2, "allocated_ram_mb": 2048.0, "cpu_percent": 88.0, "ram_usage_mb": 1900.0, "swap_mb": 999.0},
+                    ts=ts,
+                ))
+                batch.append(main.build_excluded_observation(
+                    "104", "LXC",
+                    {"allocated_cpus": 1, "allocated_ram_mb": 512.0, "cpu_percent": 40.0, "ram_usage_mb": 340.0, "swap_mb": 0.0},
+                    ts=ts,
+                ))
+
+            # 10 samples for low-confidence LXC 100
+            for k in range(10):
+                batch.append(main.build_excluded_observation(
+                    "100", "LXC",
+                    {"allocated_cpus": 2, "allocated_ram_mb": 2048.0, "cpu_percent": 1.0, "ram_usage_mb": 100.0, "swap_mb": 0.0},
+                    ts=now - (10 - k) * 60,
+                ))
+
+            # 1 stale observation (>14 days old) for retention pruning test
+            batch.append(main.build_excluded_observation(
+                "999", "LXC",
+                {"allocated_cpus": 2, "allocated_ram_mb": 2048.0, "cpu_percent": 1.0, "ram_usage_mb": 100.0, "swap_mb": 0.0},
+                ts=now - 20 * 86400,
+            ))
+
+            st.log_excluded_observations_batch(batch)
+
+            summary = st.get_performance_summary(days=1)
+            excl = summary["excluded_opportunities"]
+            by_key = {(e["entity_type"], e["entity_id"]): e for e in excl["entities"]}
+
+            lxc_111 = by_key[("LXC", "111")]
+            assert lxc_111["assessment"] == "overprovisioned"
+            assert lxc_111["would_help"] is True
+            assert lxc_111["low_confidence"] is False
+            assert lxc_111["potential_ram_saved_mb"] > 5000
+            assert lxc_111["potential_cpu_saved"] >= 2
+
+            vm_112 = by_key[("VM", "112")]
+            assert vm_112["assessment"] == "underprovisioned"
+            assert vm_112["would_help"] is True
+            assert vm_112["peak_swap_mb"] == 0.0, "VM excluded observation must zero out swap_mb"
+
+            lxc_104 = by_key[("LXC", "104")]
+            assert lxc_104["assessment"] == "well_sized"
+            assert lxc_104["would_help"] is False
+
+            lxc_100 = by_key[("LXC", "100")]
+            assert lxc_100["low_confidence"] is True
+
+            assert excl["helpful_count"] == 3  # 111, 112, 100
+            assert excl["overprovisioned_count"] == 2  # 111, 100
+            assert excl["underprovisioned_count"] == 1  # 112
+            assert excl["total_reclaimable_ram_mb"] > 6000
+            assert excl["total_reclaimable_cpus"] >= 3
+
+            # Verify zero pollution of prediction_logs or scale_events
+            c = _tmp_conn()
+            try:
+                assert c.execute("SELECT COUNT(*) FROM prediction_logs").fetchone()[0] == 0
+                assert c.execute("SELECT COUNT(*) FROM scale_events").fetchone()[0] == 0
+            finally:
+                c.close()
+
+            # Verify retention pruning cleans >14d excluded_observations while keeping recent
+            st.cleanup_prediction_logs(retention_days=14)
+            c = _tmp_conn()
+            try:
+                stale_cnt = c.execute("SELECT COUNT(*) FROM excluded_observations WHERE entity_id='999'").fetchone()[0]
+                recent_cnt = c.execute("SELECT COUNT(*) FROM excluded_observations WHERE entity_id='111'").fetchone()[0]
+            finally:
+                c.close()
+            assert stale_cnt == 0 and recent_cnt == 70
+        finally:
+            st.get_db_connection = orig_conn
+            st.DATABASE_PATH = orig_st_db
+            config.DATABASE_PATH = orig_cfg_db
+
+
+def test_report_renders_excluded_opportunities_text_and_json():
+    """Verify report.print_report() and print_json() render excluded optimization insights cleanly."""
+    import contextlib
+    import io
+    import json
+    import sqlite3 as _sq
+    import config
+    import main
+    import report
+    import storage as st
+
+    with tempfile.TemporaryDirectory() as tmp:
+        orig_st_db = st.DATABASE_PATH
+        orig_cfg_db = config.DATABASE_PATH
+        orig_conn = st.get_db_connection
+        test_db = os.path.join(tmp, "report_excl.db")
+        config.DATABASE_PATH = test_db
+        st.DATABASE_PATH = test_db
+
+        def _tmp_conn():
+            c = _sq.connect(test_db, timeout=30.0)
+            c.row_factory = _sq.Row
+            return c
+
+        st.get_db_connection = _tmp_conn
+        try:
+            st.init_db()
+
+            # Empty DB first
+            buf_empty = io.StringIO()
+            with contextlib.redirect_stdout(buf_empty):
+                report.print_report(days=1)
+            empty_out = buf_empty.getvalue()
+            assert "Excluded Entities — Optimization Potential (Read-Only)" in empty_out
+            assert "No excluded entities observed in this period." in empty_out
+
+            # Seed excluded observations
+            now = time.time()
+            recs = [
+                main.build_excluded_observation(
+                    "111", "LXC",
+                    {"allocated_cpus": 4, "allocated_ram_mb": 8192.0, "cpu_percent": 2.0, "ram_usage_mb": 1000.0, "swap_mb": 0.0},
+                    ts=now - k * 60,
+                )
+                for k in range(65)
+            ] + [
+                main.build_excluded_observation(
+                    "112", "VM",
+                    {"allocated_cpus": 2, "allocated_ram_mb": 2048.0, "cpu_percent": 90.0, "ram_usage_mb": 1950.0},
+                    ts=now - k * 60,
+                )
+                for k in range(65)
+            ]
+            st.log_excluded_observations_batch(recs)
+
+            buf_text = io.StringIO()
+            with contextlib.redirect_stdout(buf_text):
+                report.print_report(days=1)
+            text_out = buf_text.getvalue()
+            assert "Excluded Entities — Optimization Potential (Read-Only)" in text_out
+            assert "LXC 111" in text_out
+            assert "VM 112" in text_out
+            assert "Overprovisioned" in text_out
+            assert "Underprovisioned" in text_out
+            assert "never modified automatically" in text_out
+
+            buf_json = io.StringIO()
+            with contextlib.redirect_stdout(buf_json):
+                report.print_json(days=1)
+            parsed = json.loads(buf_json.getvalue())
+            assert parsed["excluded_opportunities"]["overprovisioned_count"] == 1
+            assert parsed["excluded_opportunities"]["underprovisioned_count"] == 1
+        finally:
+            st.get_db_connection = orig_conn
+            st.DATABASE_PATH = orig_st_db
+            config.DATABASE_PATH = orig_cfg_db
+
+
 if __name__ == "__main__":
     print("Running Mock AI Predictor Tests...")
     test_scale_event_logging()
@@ -3054,4 +3246,6 @@ if __name__ == "__main__":
     test_update_vm_and_lxc_prewrite_validation_rejects_invalid_configs()
     test_anti_overallocation_vm_guards_and_cycle_free_ram_tracking()
     test_proxmox_validation_edge_cases_comprehensive()
+    test_excluded_entity_tracking_and_optimization_opportunities()
+    test_report_renders_excluded_opportunities_text_and_json()
     print("All mock tests passed!")

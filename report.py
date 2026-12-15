@@ -124,6 +124,59 @@ def print_report(days: int = 1):
                 f"{a['samples']:>8d}   {mae_bar}"
             )
 
+    # --- Excluded entities shadow optimization opportunities ---
+    excl = data.get("excluded_opportunities") or {}
+    excl_entities = excl.get("entities") or []
+    print()
+    print("  ┌─ Excluded Entities — Optimization Potential (Read-Only) ─")
+    if not excl_entities:
+        print("  │  No excluded entities observed in this period.")
+    else:
+        print(
+            f"  │  {'Entity':<9} {'Alloc':<12} {'Peak':<13} "
+            f"{'Suggested':<12} {'Assessment'}"
+        )
+        print("  │  " + "─" * 68)
+        for e in excl_entities:
+            label = f"{e['entity_type']} {e['entity_id']}"
+            alloc_str = f"{e['allocated_cpus']}c/{e['allocated_ram_mb']:.0f}M"
+            peak_str = f"{e['peak_cpu_pct']:.0f}%/{e['peak_ram_mb']:.0f}M"
+            sugg_str = f"{e['recommended_cpus']}c/{e['recommended_ram_mb']:.0f}M"
+            if e["assessment"] == "overprovisioned":
+                ram_delta = e["potential_ram_saved_mb"]
+                cpu_delta = e["potential_cpu_saved"]
+                status = f"Overprovisioned (-{ram_delta:.0f}M, -{cpu_delta}c)"
+            elif e["assessment"] == "underprovisioned":
+                status = "Underprovisioned (needs headroom)"
+            else:
+                status = "Well-sized"
+            if e.get("low_confidence"):
+                status += " [low data]"
+            print(
+                f"  │  {label:<9} {alloc_str:<12} {peak_str:<13} "
+                f"{sugg_str:<12} {status}"
+            )
+
+        print("  │")
+        if excl.get("helpful_count", 0) == 0:
+            print("  │  Verdict: Excluded guests look well-sized; autoscaling would have minimal impact.")
+        else:
+            if excl.get("overprovisioned_count", 0) > 0:
+                reclaim_mb = excl["total_reclaimable_ram_mb"]
+                reclaim_cpus = excl["total_reclaimable_cpus"]
+                n_over = excl["overprovisioned_count"]
+                print(
+                    f"  │  Potential reclaim: ~{reclaim_mb:.0f} MB ({reclaim_mb / 1024:.2f} GB) RAM, "
+                    f"{reclaim_cpus} vCPU cores across {n_over} overprovisioned guest(s)."
+                )
+            if excl.get("underprovisioned_count", 0) > 0:
+                n_under = excl["underprovisioned_count"]
+                print(
+                    f"  │  Pressure detected: {n_under} excluded guest(s) could benefit "
+                    "from scale-up headroom."
+                )
+            print("  │  (Advisory only — excluded guests are never modified automatically.)")
+
     print()
     print("═" * 60)
     print()
