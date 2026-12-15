@@ -2858,6 +2858,142 @@ def test_anti_overallocation_vm_guards_and_cycle_free_ram_tracking():
         config.MAX_RAM_OVERCOMMIT_RATIO = orig_overcommit
 
 
+def test_proxmox_validation_edge_cases_comprehensive():
+    """Cover _parse_memory_mb, hotplug=0/pending delete, sockets=0, _align_vm_memory_mb,
+    empty host_metrics fallback, and misconfigured min_ram_mb vs capacity caps."""
+    # pylint: disable=protected-access
+    import config
+    from proxmox_api import ProxmoxClient
+    from scaler import Scaler, _align_vm_memory_mb
+
+    # 1. _parse_memory_mb edge cases
+    assert ProxmoxClient._parse_memory_mb(None) == 512
+    assert ProxmoxClient._parse_memory_mb("") == 512
+    assert ProxmoxClient._parse_memory_mb("invalid") == 512
+    assert ProxmoxClient._parse_memory_mb(True) == 512
+    assert ProxmoxClient._parse_memory_mb("4096") == 4096
+    assert ProxmoxClient._parse_memory_mb("current=2048,maxmem=4096") == 2048
+
+    # 2. get_vm_config edge cases: hotplug="0" and pending delete on vcpus + numa0
+    class FakeQemuItem:
+        def __init__(self):
+            self.put_calls = []
+
+            class _Config:
+                @staticmethod
+                def get():
+                    return {
+                        "cores": 2, "memory": 4096, "sockets": 1,
+                        "hotplug": "0", "vcpus": 2, "numa": 1, "numa0": "cpus=0-1,memory=4096",
+                    }
+
+                def put(self, **kwargs):
+                    self.put_calls_ref.append(kwargs)
+
+            _Config.put_calls_ref = self.put_calls
+
+            class _Pending:
+                @staticmethod
+                def get():
+                    return [
+                        {"key": "vcpus", "delete": 1},
+                        {"key": "numa0", "delete": 1},
+                    ]
+
+            self.config = _Config()
+            self.pending = _Pending()
+
+    item = FakeQemuItem()
+    client = ProxmoxClient.__new__(ProxmoxClient)
+    client.proxmox = True
+    client.node = type("_Node", (), {"qemu": lambda _self, _id: item})()
+    cfg = client.get_vm_config("105")
+    assert cfg["hotplug_cpu"] is False
+    assert cfg["hotplug_memory"] is False
+    assert cfg["vcpus"] is None
+    assert cfg["has_custom_numa"] is False
+
+    # 3. update_vm_resources rejects invalid sockets=0 with zero API calls
+    assert client.update_vm_resources("105", cpus=2, ram_mb=2048, sockets=0) is False
+    assert not item.put_calls
+
+    # 4. _align_vm_memory_mb edge cases
+    assert _align_vm_memory_mb(8200, {"hotplug_memory": True}, 1, max_ram_ceiling=8500) == 8192
+    assert _align_vm_memory_mb(3500, {"hugepages": "1024"}, 1) == 4096
+    assert _align_vm_memory_mb(2049, {"hugepages": "2"}, 2) == 2050
+    assert _align_vm_memory_mb(2049, {"numa": True}, 2) == 2050
+
+    # 5. Failed get_host_usage() sentinel must NOT scale down a 4-core LXC to 1 core
+    class RecordingPx:
+        def __init__(self):
+            self.updates = []
+
+        def update_lxc_resources(self, _id, cpus, ram_mb, swap_mb=None):
+            self.updates.append((cpus, ram_mb, swap_mb))
+            return True
+
+    px_empty = RecordingPx()
+    scaler_empty = Scaler(px_empty)
+    empty_host = {"cpu_percent": 0.0, "ram_percent": 0.0, "physical_cpus": 1, "total_ram_mb": 0.0}
+    scaler_empty.evaluate_and_scale(
+        "100", "LXC",
+        {"min_cpus": 4, "max_cpus": 6, "min_ram_mb": 2048, "max_ram_mb": 4096},
+        {"cpu_percent": 40.0, "ram_usage_mb": 2048.0, "recent_peak_ram": 2048.0, "predicted_swap_mb": 0.0},
+        {
+            "allocated_cpus": 4, "allocated_ram_mb": 2048.0, "ram_usage_mb": 1600.0,
+            "cpu_percent": 40.0, "swap_mb": 0.0, "allocated_swap_mb": 256.0,
+        },
+        host_metrics=empty_host,
+    )
+    if px_empty.updates:
+        assert px_empty.updates[-1][0] == 4, (
+            f"Empty host_metrics sentinel caused spurious CPU scale-down: {px_empty.updates}"
+        )
+
+    # 6. Misconfigured min_ram_mb cannot punch through AVAILABLE-RAM CAP or WORST-CASE RAM CAP
+    orig_reserve = config.HOST_RAM_RESERVE_PERCENT
+    orig_max_ram = config.MAX_HOST_RAM_ALLOCATION_PERCENT
+    orig_overcommit = config.MAX_RAM_OVERCOMMIT_RATIO
+    try:
+        config.HOST_RAM_RESERVE_PERCENT = 12.5
+        config.MAX_HOST_RAM_ALLOCATION_PERCENT = 95.0
+        config.MAX_RAM_OVERCOMMIT_RATIO = 4.0
+
+        px_cap = RecordingPx()
+        scaler_cap = Scaler(px_cap)
+        bad_min_base = {"min_cpus": 1, "max_cpus": 4, "min_ram_mb": 4096, "max_ram_mb": 8192}
+        cur_1g = {
+            "allocated_cpus": 1, "allocated_ram_mb": 1024.0, "ram_usage_mb": 950.0,
+            "cpu_percent": 10.0, "swap_mb": 0.0, "allocated_swap_mb": 256.0,
+        }
+        pred_4g = {"cpu_percent": 10.0, "ram_usage_mb": 4096.0, "recent_peak_ram": 4096.0, "predicted_swap_mb": 0.0}
+
+        # AVAILABLE-RAM CAP: 8192 total, 75% used (2048 free) - 1024 reserve = 1024 available -> 2048 MB max (not 4096)
+        scaler_cap.evaluate_and_scale(
+            "100", "LXC", bad_min_base, pred_4g, dict(cur_1g),
+            host_metrics={"cpu_percent": 10.0, "ram_percent": 75.0, "disk_swap_percent": 0.0, "physical_cpus": 8, "total_ram_mb": 8192.0},
+        )
+        assert px_cap.updates[-1][1] == 2048, f"Expected AVAILABLE-RAM CAP 2048, got {px_cap.updates[-1]}"
+
+        # WORST-CASE RAM CAP: 1.0x overcommit, 7168 budget, 7000 committed -> 168 left -> 1192 MB max (not 4096)
+        config.MAX_RAM_OVERCOMMIT_RATIO = 1.0
+        px_cap.updates.clear()
+        scaler_cap.evaluate_and_scale(
+            "100", "LXC", bad_min_base, pred_4g, dict(cur_1g),
+            host_metrics={
+                "cpu_percent": 10.0, "ram_percent": 20.0, "disk_swap_percent": 0.0,
+                "physical_cpus": 8, "total_ram_mb": 8192.0,
+                "committed_cpus": 2, "committed_ram_mb": 7000.0,
+                "running_committed_cpus": 2, "running_committed_ram_mb": 7000.0,
+            },
+        )
+        assert px_cap.updates[-1][1] == 1192, f"Expected WORST-CASE RAM CAP 1192, got {px_cap.updates[-1]}"
+    finally:
+        config.HOST_RAM_RESERVE_PERCENT = orig_reserve
+        config.MAX_HOST_RAM_ALLOCATION_PERCENT = orig_max_ram
+        config.MAX_RAM_OVERCOMMIT_RATIO = orig_overcommit
+
+
 if __name__ == "__main__":
     print("Running Mock AI Predictor Tests...")
     test_scale_event_logging()
@@ -2917,4 +3053,5 @@ if __name__ == "__main__":
     test_vm_config_guards_balloon_numa_hotplug_alignment()
     test_update_vm_and_lxc_prewrite_validation_rejects_invalid_configs()
     test_anti_overallocation_vm_guards_and_cycle_free_ram_tracking()
+    test_proxmox_validation_edge_cases_comprehensive()
     print("All mock tests passed!")
