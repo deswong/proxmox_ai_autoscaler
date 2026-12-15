@@ -1818,6 +1818,32 @@ def test_database_path_is_absolute():
     )
 
 
+def test_models_dir_is_absolute():
+    """config.MODELS_DIR and Predictor() must anchor to config.BASE_DIR regardless of CWD."""
+    import config
+
+    assert os.path.isabs(config.MODELS_DIR), (
+        f"Expected absolute MODELS_DIR, got {config.MODELS_DIR}"
+    )
+    assert config.MODELS_DIR.startswith(config.BASE_DIR), (
+        f"Expected MODELS_DIR under {config.BASE_DIR}, got {config.MODELS_DIR}"
+    )
+
+    orig_cwd = os.getcwd()
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            os.chdir(tmp)
+            p = Predictor()
+            assert p.models_dir == config.MODELS_DIR, (
+                f"Expected Predictor.models_dir={config.MODELS_DIR}, got {p.models_dir}"
+            )
+            assert not os.path.exists(os.path.join(tmp, "models")), (
+                "Predictor() created a relative ./models directory in CWD"
+            )
+        finally:
+            os.chdir(orig_cwd)
+
+
 if __name__ == "__main__":
     print("Running Mock AI Predictor Tests...")
     test_scale_event_logging()
@@ -1861,4 +1887,5 @@ if __name__ == "__main__":
     test_vm_metrics_uses_full_flag_for_balloon_mem()
     test_cleanup_prunes_old_scale_events()
     test_database_path_is_absolute()
+    test_models_dir_is_absolute()
     print("All mock tests passed!")

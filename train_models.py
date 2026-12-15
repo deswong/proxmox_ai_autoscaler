@@ -7,6 +7,7 @@ from config import (
     EXCLUDED_LXCS,
     EXCLUDED_VMS,
     LGB_TRAIN_THREADS,
+    MODELS_DIR,
     TRAINING_DAYS_LOOKBACK,
 )
 from proxmox_api import ProxmoxClient
@@ -143,13 +144,15 @@ def _train_regressor(X_matrix, y_target, sample_weights, categorical_features):
 
 
 def train_for_entity(
-    px_client, entity_id, entity_type, models_dir="./models", shared_context=None
+    px_client, entity_id, entity_type, models_dir=None, shared_context=None
 ):
     """
     Pulls 1-minute resolution RRD data (timeframe="day", matching live inference),
     joins logged SQLite context (load, KSM, overcommit, swap), and trains
     LightGBM regressors for CPU%, RAM MB, and swap MB (LXC only).
     """
+    if models_dir is None:
+        models_dir = MODELS_DIR
     # Always train on 1-minute RRD resolution ("day" = 1440 x 60s samples) so
     # lookback (15 min), prediction horizon (+2 min), and deltas match predictor.py 1:1.
     timeframe = "day"
@@ -325,8 +328,7 @@ def train_for_entity(
     # groups hours and weekdays into ordered buckets rather than treating them as floats.
     _categorical_features = [100, 101]
 
-    if not os.path.exists(models_dir):
-        os.makedirs(models_dir)
+    os.makedirs(models_dir, exist_ok=True)
 
     prefix = entity_type.lower()
 

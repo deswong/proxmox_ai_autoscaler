@@ -4,21 +4,20 @@ import numpy as np
 import logging
 import os
 from typing import List, Optional
-from config import LGB_INFERENCE_THREADS
+from config import LGB_INFERENCE_THREADS, MODELS_DIR
 
 logger = logging.getLogger("predictor")
 
 
 class Predictor:
-    def __init__(self, prediction_horizon=2, models_dir="./models"):
+    def __init__(self, prediction_horizon=2, models_dir=None):
         """
         prediction_horizon: Number of future intervals (minutes) to predict.
         models_dir: Location where the nightly training cron task saves LightGBM .lgb weights.
         """
         self.prediction_horizon = prediction_horizon
-        self.models_dir = models_dir
-        if not os.path.exists(models_dir):
-            os.makedirs(models_dir)
+        self.models_dir = MODELS_DIR if models_dir is None else models_dir
+        os.makedirs(self.models_dir, exist_ok=True)
 
         self._model_cache = {}   # Store loaded Boosters in RAM
         self._model_mtimes = {}  # File modification times to detect fresh nightly trains

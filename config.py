@@ -164,4 +164,10 @@ DATABASE_PATH = (
     if os.path.isabs(_raw_db_path)
     else os.path.join(BASE_DIR, _raw_db_path)
 )
+_raw_models_dir = os.getenv("MODELS_DIR", "models")
+MODELS_DIR = (
+    _raw_models_dir
+    if os.path.isabs(_raw_models_dir)
+    else os.path.join(BASE_DIR, _raw_models_dir)
+)
 POLL_INTERVAL_SECONDS = 60
