@@ -356,6 +356,11 @@ class ProxmoxClient:
             return False
 
         max_retries = 3
+        effective_sockets = (
+            int(sockets)
+            if sockets is not None
+            else int((self.get_vm_config(vm_id) or {}).get("sockets", 1) or 1)
+        )
 
         for attempt in range(max_retries):
             try:
@@ -363,7 +368,6 @@ class ProxmoxClient:
                 # Always write vcpus equal to the new total vCPU count (cores × sockets).
                 # QEMU requires vcpus ≤ cores × sockets; omitting this leaves stale
                 # vcpus values from prior configs that can block VM start/shutdown.
-                effective_sockets = int(sockets) if sockets is not None else 1
                 total_vcpus = int(cpus) * effective_sockets
                 kwargs = {"cores": int(cpus), "memory": int(ram_mb), "vcpus": total_vcpus}
                 if sockets is not None:

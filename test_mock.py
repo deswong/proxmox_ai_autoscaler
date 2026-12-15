@@ -1844,6 +1844,778 @@ def test_models_dir_is_absolute():
             os.chdir(orig_cwd)
 
 
+def test_proxmox_api_get_vm_config_merges_pending_and_handles_pending_error():
+    """get_vm_config must overlay pending keys onto active config and survive pending API errors."""
+    from proxmox_api import ProxmoxClient
+
+    class FakeQemuItem:
+        def __init__(self, pending_fail=False):
+            self.pending_fail = pending_fail
+
+            class _Config:
+                @staticmethod
+                def get():
+                    return {"cores": 2, "memory": 4096, "sockets": 2}
+
+            class _Pending:
+                def __init__(self, fail):
+                    self.fail = fail
+
+                def get(self):
+                    if self.fail:
+                        raise RuntimeError("500 internal error")
+                    return [{"key": "memory", "value": 4096, "pending": 6144}]
+
+            self.config = _Config()
+            self.pending = _Pending(pending_fail)
+
+    class FakeNode:
+        def __init__(self, pending_fail=False):
+            self._item = FakeQemuItem(pending_fail=pending_fail)
+
+        def qemu(self, _vm_id):
+            return self._item
+
+    client = ProxmoxClient.__new__(ProxmoxClient)
+    client.proxmox = True
+    client.node = FakeNode(pending_fail=False)
+
+    cfg = client.get_vm_config("105")
+    assert cfg["ram_mb"] == 6144
+    assert cfg["cores"] == 2
+    assert cfg["sockets"] == 2
+    assert cfg["total_vcpus"] == 4
+    assert cfg["active_ram_mb"] == 4096
+    assert cfg["active_total_vcpus"] == 4
+
+    client.node = FakeNode(pending_fail=True)
+    cfg_fallback = client.get_vm_config("105")
+    assert cfg_fallback["ram_mb"] == 4096
+    assert cfg_fallback["cores"] == 2
+    assert cfg_fallback["sockets"] == 2
+
+
+def test_proxmox_api_update_lxc_lock_bails_immediately_and_retries_transient():
+    """update_lxc_resources must bail without sleep on lock errors and retry transient failures."""
+    import proxmox_api
+    from proxmox_api import ProxmoxClient
+
+    sleeps = []
+
+    class FakeConfig:
+        def __init__(self, fail_sequence):
+            self.fail_sequence = list(fail_sequence)
+            self.calls = []
+
+        def put(self, **kwargs):
+            self.calls.append(kwargs)
+            if self.fail_sequence:
+                err = self.fail_sequence.pop(0)
+                if err is not None:
+                    raise err
+
+    class FakeNode:
+        def __init__(self, fail_sequence):
+            self._cfg = FakeConfig(fail_sequence)
+
+        def lxc(self, _id):
+            return type("_Lxc", (), {"config": self._cfg})()
+
+    orig_sleep = proxmox_api.time.sleep
+    proxmox_api.time.sleep = sleeps.append
+    try:
+        client = ProxmoxClient.__new__(ProxmoxClient)
+        client.proxmox = True
+
+        # Lock error: 1 call, 0 sleeps, returns False
+        client.node = FakeNode([RuntimeError("CT 100 is locked (backup)")])
+        ok = client.update_lxc_resources("100", 2, 1024)
+        assert ok is False
+        assert len(client.node.lxc("100").config.calls) == 1
+        assert not sleeps
+
+        # Transient error followed by success: 2 calls, 1 sleep, returns True
+        client.node = FakeNode([RuntimeError("temporary timeout"), None])
+        ok2 = client.update_lxc_resources("100", 2, 1024)
+        assert ok2 is True
+        assert len(client.node.lxc("100").config.calls) == 2
+        assert sleeps == [1]
+    finally:
+        proxmox_api.time.sleep = orig_sleep
+
+
+def test_proxmox_api_update_vm_preserves_multisocket_vcpus():
+    """update_vm_resources must preserve active sockets*cores for vcpus when sockets=None."""
+    from proxmox_api import ProxmoxClient
+
+    class FakeQemuItem:
+        def __init__(self):
+            self.put_calls = []
+            self.config_get_calls = 0
+
+            class _Config:
+                def __init__(self, outer):
+                    self.outer = outer
+
+                def get(self):
+                    self.outer.config_get_calls += 1
+                    return {"cores": 2, "memory": 4096, "sockets": 2}
+
+                def put(self, **kwargs):
+                    self.outer.put_calls.append(kwargs)
+
+            class _Pending:
+                @staticmethod
+                def get():
+                    return []
+
+            self.config = _Config(self)
+            self.pending = _Pending()
+
+    item = FakeQemuItem()
+    client = ProxmoxClient.__new__(ProxmoxClient)
+    client.proxmox = True
+    client.node = type("_Node", (), {"qemu": lambda _self, _id: item})()
+
+    ok = client.update_vm_resources("105", cpus=3, ram_mb=6144)
+    assert ok is True
+    assert item.config_get_calls == 1
+    assert item.put_calls[-1] == {"cores": 3, "memory": 6144, "vcpus": 6}
+
+    ok2 = client.update_vm_resources("105", cpus=3, ram_mb=6144, sockets=1)
+    assert ok2 is True
+    assert item.config_get_calls == 1, "Explicit sockets should not re-query config"
+    assert item.put_calls[-1] == {"cores": 3, "memory": 6144, "vcpus": 3, "sockets": 1}
+
+
+def test_proxmox_api_local_disk_swap_and_committed_cache():
+    """Verify _read_local_disk_swap_percent parsing and get_all_committed_resources 5s cache."""
+    # pylint: disable=protected-access
+    import builtins
+    import io
+    import proxmox_api
+    from proxmox_api import ProxmoxClient
+
+    orig_host = proxmox_api.PROXMOX_HOST
+    orig_node = proxmox_api.NODE_NAME
+    orig_open = builtins.open
+    try:
+        proxmox_api.PROXMOX_HOST = "10.0.0.5"
+        proxmox_api.NODE_NAME = "remote-node"
+        assert ProxmoxClient._read_local_disk_swap_percent(33.3) == (33.3, False)
+
+        proxmox_api.PROXMOX_HOST = "127.0.0.1"
+        zram_only = "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t4000000\t1000000\t100\n"
+        mixed = zram_only + "/dev/dm-0\tpartition\t1000\t250\t-1\n"
+
+        def _make_fake_open(content):
+            def _fake_open(path, *args, **kwargs):
+                if path == "/proc/swaps":
+                    return io.StringIO(content)
+                return orig_open(path, *args, **kwargs)
+            return _fake_open
+
+        builtins.open = _make_fake_open(zram_only)
+        assert ProxmoxClient._read_local_disk_swap_percent(25.0) == (0.0, True)
+
+        builtins.open = _make_fake_open(mixed)
+        assert ProxmoxClient._read_local_disk_swap_percent(10.0) == (25.0, True)
+    finally:
+        builtins.open = orig_open
+        proxmox_api.PROXMOX_HOST = orig_host
+        proxmox_api.NODE_NAME = orig_node
+
+    class FakeEndpoint:
+        def __init__(self, data):
+            self.data = data
+            self.calls = 0
+
+        def get(self, **_kwargs):
+            self.calls += 1
+            return self.data
+
+    class FakeNode:
+        def __init__(self):
+            self.lxc = FakeEndpoint([
+                {"vmid": 100, "status": "running", "cpus": 2, "maxmem": 1024 * 1024 * 1024},
+                {"vmid": 101, "status": "stopped", "cpus": 4, "maxmem": 2048 * 1024 * 1024},
+            ])
+            self.qemu = FakeEndpoint([
+                {"vmid": 105, "status": "running", "cpus": 4, "maxmem": 4096 * 1024 * 1024},
+            ])
+
+    client = ProxmoxClient.__new__(ProxmoxClient)
+    client.proxmox = True
+    client._last_raw_lxcs = None
+    client._last_raw_vms = None
+    client._last_raw_ts = 0.0
+    client.node = FakeNode()
+
+    client.get_all_lxc_metrics()
+    client.get_all_vm_metrics()
+    assert client.node.lxc.calls == 1 and client.node.qemu.calls == 1
+
+    comm_cached = client.get_all_committed_resources()
+    assert client.node.lxc.calls == 1 and client.node.qemu.calls == 1, "Expected 5s cache hit"
+    assert comm_cached["committed_cpus"] == 10
+    assert comm_cached["running_committed_cpus"] == 6
+    assert abs(comm_cached["committed_ram_mb"] - 7168.0) < 0.1
+    assert abs(comm_cached["running_committed_ram_mb"] - 5120.0) < 0.1
+    assert comm_cached["stopped_entity_count"] == 1
+
+    client._last_raw_ts = time.time() - 10.0
+    client.get_all_committed_resources()
+    assert client.node.lxc.calls == 2 and client.node.qemu.calls == 2
+
+
+def test_train_and_predict_end_to_end_lgb_parity():
+    """Trained CPU/RAM/swap LightGBM models must load in Predictor and produce matching forecasts."""
+    # pylint: disable=protected-access
+    import sqlite3 as _sq
+    import config
+    import storage as st
+    import train_models
+
+    with tempfile.TemporaryDirectory() as tmp:
+        orig_st_db = st.DATABASE_PATH
+        orig_cfg_db = config.DATABASE_PATH
+        orig_conn = st.get_db_connection
+        test_db = os.path.join(tmp, "e2e.db")
+        models_dir = os.path.join(tmp, "models")
+        config.DATABASE_PATH = test_db
+        st.DATABASE_PATH = test_db
+
+        def _tmp_conn():
+            c = _sq.connect(test_db, timeout=30.0)
+            c.row_factory = _sq.Row
+            return c
+
+        st.get_db_connection = _tmp_conn
+        try:
+            st.init_db()
+            base_ts = int(time.time()) // 60 * 60 - 3600
+            # Build 60 contiguous RRD samples WITHOUT swap key so SQLite swap fallback is tested
+            rrd = [
+                {
+                    "time": base_ts + k * 60,
+                    "cpu": 0.35,
+                    "mem": 1500 * 1024 * 1024,
+                    "diskread": 100.0,
+                    "diskwrite": 50.0,
+                    "netin": 200.0,
+                    "netout": 150.0,
+                }
+                for k in range(60)
+            ]
+            # Log SQLite context with actual swap=128 MB per minute
+            records = [
+                (
+                    "100", base_ts + k * 60, 35.0, 1500.0, 128.0, 0.0, 0.0, 0.0, 0.0,
+                    12, 1, 0.5, 0.4, 1.0, 0.5, 3, 0.0,
+                    35.0, 1500.0, 128.0, 1, 4, 512, 4096,
+                )
+                for k in range(60)
+            ]
+            st.log_predictions_batch(records)
+
+            class MockPx:
+                def get_lxc_rrd_history(self, _id, timeframe="day"):
+                    assert timeframe == "day"
+                    return rrd
+
+                def get_node_rrd_history(self, timeframe="day"):
+                    assert timeframe == "day"
+                    return [{"time": r["time"], "cpu": 0.2, "memused": 4e9, "memtotal": 16e9, "swapused": 0, "swaptotal": 4e9} for r in rrd]
+
+                def get_all_lxc_metrics(self):
+                    return {"100": {"allocated_cpus": 2, "allocated_ram_mb": 2048.0}}
+
+                def get_all_vm_metrics(self):
+                    return {}
+
+                def get_host_usage(self):
+                    return {"physical_cpus": 8, "total_ram_mb": 16000.0}
+
+            train_models.train_for_entity(MockPx(), "100", "LXC", models_dir=models_dir)
+            for suffix in ("cpu", "ram", "swap"):
+                assert os.path.exists(os.path.join(models_dir, f"lxc_100_{suffix}.lgb"))
+
+            pred = Predictor(models_dir=models_dir)
+            out = pred.predict_next_usage(
+                "100", rrd[-20:], entity_type="LXC",
+                host_context={"cpu_percent": 20.0, "ram_percent": 25.0, "swap_percent": 0.0},
+            )
+            assert len(pred._model_cache) == 3, f"Expected 3 loaded Boosters, got {len(pred._model_cache)}"
+            assert 25.0 <= out["cpu_percent"] <= 45.0, f"Unexpected CPU forecast: {out['cpu_percent']}"
+            assert 1200.0 <= out["ram_usage_mb"] <= 1800.0, f"Unexpected RAM forecast: {out['ram_usage_mb']}"
+            assert 80.0 <= out["predicted_swap_mb"] <= 180.0, f"Unexpected swap forecast: {out['predicted_swap_mb']}"
+        finally:
+            st.get_db_connection = orig_conn
+            st.DATABASE_PATH = orig_st_db
+            config.DATABASE_PATH = orig_cfg_db
+
+
+def test_predictor_model_cache_hot_reload_and_eviction():
+    """Predictor._get_model must cache hits, reload on mtime bump, survive corrupt files, and evict deleted files."""
+    # pylint: disable=protected-access
+    import lightgbm as lgb
+    import numpy as np
+
+    with tempfile.TemporaryDirectory() as tmp_models:
+        model_path = os.path.join(tmp_models, "lxc_200_cpu.lgb")
+        X = np.zeros((20, 108))
+        y = np.ones(20) * 15.0
+        ds = lgb.Dataset(X, label=y)
+        lgb.train({"objective": "regression", "verbose": -1}, ds, num_boost_round=2).save_model(model_path)
+
+        pred = Predictor(models_dir=tmp_models)
+        b1 = pred._get_model(model_path)
+        assert b1 is not None
+        assert pred._get_model(model_path) is b1, "Expected cached Booster instance"
+
+        # Rewrite and advance mtime to trigger hot reload
+        old_mtime = os.path.getmtime(model_path)
+        lgb.train({"objective": "regression", "verbose": -1}, ds, num_boost_round=3).save_model(model_path)
+        os.utime(model_path, (old_mtime + 10, old_mtime + 10))
+        b2 = pred._get_model(model_path)
+        assert b2 is not None and b2 is not b1, "Expected hot-reloaded Booster on mtime change"
+
+        # Corrupt model file should return None without raising
+        with open(model_path, "wb") as f:
+            f.write(b"not a valid lightgbm model")
+        os.utime(model_path, (old_mtime + 20, old_mtime + 20))
+        assert pred._get_model(model_path) is None
+
+        # Deleting the file should evict stale cache entries
+        os.remove(model_path)
+        assert pred._get_model(model_path) is None
+        assert model_path not in pred._model_cache
+        assert model_path not in pred._model_mtimes
+
+
+def test_train_models_gap_rejection_and_exact_2min_horizon():
+    """train_for_entity must reject cross-gap windows and align targets at exact +2 intervals."""
+    # pylint: disable=protected-access
+    import train_models
+    import storage as st
+
+    base_ts = int(time.time()) // 60 * 60 - 7200
+    assert train_models._is_contiguous_window(
+        [{"time": base_ts}, {"time": base_ts + 60}, {"time": base_ts + 120}]
+    )
+    assert not train_models._is_contiguous_window(
+        [{"time": base_ts}, {"time": base_ts + 300}, {"time": base_ts + 360}]
+    )
+
+    # First 26 contiguous points (k=0..25 -> 10 windows) with identifiable RAM = (100 + k*10) MB,
+    # then a 600s gap before 15 more points (k=26..40).
+    rrd = []
+    for k in range(26):
+        rrd.append({"time": base_ts + k * 60, "cpu": 0.1, "mem": (100 + k * 10) * 1024 * 1024})
+    for k in range(26, 41):
+        rrd.append({"time": base_ts + k * 60 + 600, "cpu": 0.1, "mem": (100 + k * 10) * 1024 * 1024})
+
+    class MockPx:
+        def get_lxc_rrd_history(self, _id, timeframe="day"):  # pylint: disable=unused-argument
+            return rrd
+
+    captured = []
+    orig_err = st.get_prediction_errors
+    orig_ctx = st.get_recent_context_by_minute
+    orig_train = train_models._train_regressor
+    st.get_prediction_errors = lambda _id: {}
+    st.get_recent_context_by_minute = lambda _id, hours=26: {}
+
+    class _DummyModel:
+        def save_model(self, _path):
+            pass
+
+    def _capture_train(X_mat, y_tgt, _w, _cat):
+        captured.append((X_mat.copy(), y_tgt.copy()))
+        return _DummyModel()
+
+    train_models._train_regressor = _capture_train
+    try:
+        with tempfile.TemporaryDirectory() as tmp_models:
+            shared = {
+                "node_context_by_time": {},
+                "cpu_overcommit": 1.0,
+                "ram_overcommit": 1.0,
+                "container_count": 1.0,
+            }
+            train_models.train_for_entity(MockPx(), "100", "LXC", models_dir=tmp_models, shared_context=shared)
+
+        # captured[0] is CPU, captured[1] is RAM
+        X_ram, y_ram = captured[1]
+        # Only the first contiguous block of 26 points yields LOOKBACK=15, HORIZON=2 -> 10 windows (i=15..24)
+        assert len(y_ram) == 10, f"Expected 10 non-gapped windows, got {len(y_ram)}"
+        # Window 0: past_window is k=0..14 (last RAM = 100 + 14*10 = 240 MB); +2 target is k=16 (260 MB)
+        last_input_ram = float(X_ram[0, 14 * 6 + 1])
+        assert abs(last_input_ram - 240.0) < 0.1, f"Expected last window RAM 240, got {last_input_ram}"
+        assert abs(float(y_ram[0]) - 260.0) < 0.1, f"Expected exact +2 min target 260, got {y_ram[0]}"
+    finally:
+        st.get_prediction_errors = orig_err
+        st.get_recent_context_by_minute = orig_ctx
+        train_models._train_regressor = orig_train
+
+
+def test_prediction_record_sql_round_trip():
+    """main._build_prediction_record must align positionally with all 24 SQLite columns."""
+    # pylint: disable=protected-access
+    import datetime
+    import sqlite3 as _sq
+    import config
+    import main
+    import storage as st
+
+    with tempfile.TemporaryDirectory() as tmp:
+        orig_st_db = st.DATABASE_PATH
+        orig_cfg_db = config.DATABASE_PATH
+        orig_conn = st.get_db_connection
+        test_db = os.path.join(tmp, "roundtrip.db")
+        config.DATABASE_PATH = test_db
+        st.DATABASE_PATH = test_db
+
+        def _tmp_conn():
+            c = _sq.connect(test_db, timeout=30.0)
+            c.row_factory = _sq.Row
+            return c
+
+        st.get_db_connection = _tmp_conn
+        try:
+            st.init_db()
+            now_dt = datetime.datetime(2026, 12, 15, 14, 30, 0)
+            predicted = {
+                "cpu_percent": 11.1, "ram_usage_mb": 222.2, "predicted_swap_mb": 33.3,
+                "recent_peak_disk_read": 444.4, "recent_peak_disk_write": 555.5,
+                "recent_peak_net_in": 666.6, "recent_peak_net_out": 777.7,
+            }
+            current = {"cpu_percent": 12.5, "ram_usage_mb": 250.0, "swap_mb": 16.0}
+            baseline = {"min_cpus": 2, "max_cpus": 6, "min_ram_mb": 512, "max_ram_mb": 4096}
+            host = {
+                "load_avg_1m": 1.25, "load_avg_5m": 0.95,
+                "cpu_overcommit_ratio": 2.5, "ram_overcommit_ratio": 1.15,
+                "container_count": 7.0, "ksm_sharing_mb": 42.5,
+            }
+            rec = main._build_prediction_record("321", predicted, current, baseline, host, now_dt, ts=1797300000.0)
+            st.log_predictions_batch([rec])
+
+            c = _tmp_conn()
+            try:
+                row = dict(c.execute("SELECT * FROM prediction_logs").fetchone())
+            finally:
+                c.close()
+
+            expected = {
+                "lxc_id": "321", "timestamp": 1797300000.0,
+                "predicted_cpu": 11.1, "predicted_ram": 222.2, "predicted_swap": 33.3,
+                "pred_disk_read": 444.4, "pred_disk_write": 555.5,
+                "pred_net_in": 666.6, "pred_net_out": 777.7,
+                "ctx_hour": 14, "ctx_dow": now_dt.weekday(),
+                "ctx_host_load_1m": 1.25, "ctx_host_load_5m": 0.95,
+                "ctx_cpu_overcommit": 2.5, "ctx_ram_overcommit": 1.15,
+                "ctx_container_count": 7, "ctx_ksm_sharing_mb": 42.5,
+                "ctx_actual_cpu": 12.5, "ctx_actual_ram": 250.0, "ctx_actual_swap": 16.0,
+                "ctx_min_cpus": 2, "ctx_max_cpus": 6, "ctx_min_ram": 512, "ctx_max_ram": 4096,
+            }
+            for col, val in expected.items():
+                assert row[col] == val, f"Column {col} mismatch: expected {val!r}, got {row[col]!r}"
+        finally:
+            st.get_db_connection = orig_conn
+            st.DATABASE_PATH = orig_st_db
+            config.DATABASE_PATH = orig_cfg_db
+
+
+def test_process_entity_guards_and_build_host_metrics():
+    """Verify boot-grace/lock skips, check_vm_pending gating, batch logging, and build_host_metrics."""
+    import datetime
+    import main
+
+    class FakePx:
+        def __init__(self):
+            self.rrd_calls = 0
+
+        @staticmethod
+        def get_host_usage():
+            return {"physical_cpus": 8, "total_ram_mb": 16384.0, "cpu_percent": 10.0, "ram_percent": 40.0}
+
+        @staticmethod
+        def get_all_committed_resources():
+            return {
+                "committed_cpus": 12, "committed_ram_mb": 10240.0,
+                "running_committed_cpus": 8, "running_committed_ram_mb": 6144.0,
+                "total_entity_count": 3, "stopped_entity_count": 1,
+            }
+
+        @staticmethod
+        def get_entity_notes(_id, _type):
+            return "[Proxmox AI Autoscaler - Initial Allocation]\nCPU Cores: 2\nRAM: 1024 MB\n"
+
+        def get_lxc_rrd_history(self, _id, timeframe="hour"):  # pylint: disable=unused-argument
+            self.rrd_calls += 1
+            return [{"cpu": 0.2, "mem": 512 * 1024 * 1024}]
+
+        def get_vm_rrd_history(self, _id, timeframe="hour"):  # pylint: disable=unused-argument
+            self.rrd_calls += 1
+            return [{"cpu": 0.3, "mem": 1024 * 1024 * 1024}]
+
+    class FakePred:
+        @staticmethod
+        def predict_next_usage(
+            _id, _rrd, entity_type="LXC", host_context=None  # pylint: disable=unused-argument
+        ):
+            return {"cpu_percent": 20.0, "ram_usage_mb": 512.0, "predicted_swap_mb": 0.0}
+
+    class FakeScaler:
+        def __init__(self):
+            self.lxc_calls = 0
+            self.vm_calls = 0
+
+        def evaluate_and_scale(self, *_args, **_kwargs):
+            self.lxc_calls += 1
+
+        def apply_vm_pending_config(self, *_args, **_kwargs):
+            self.vm_calls += 1
+
+    px = FakePx()
+    hm = main.build_host_metrics(
+        px,
+        {"100": {"allocated_cpus": 4, "allocated_ram_mb": 4096.0}},
+        {"105": {"allocated_cpus": 4, "allocated_ram_mb": 4096.0}},
+    )
+    assert abs(hm["cpu_overcommit_ratio"] - 1.0) < 1e-6
+    assert abs(hm["ram_overcommit_ratio"] - 0.5) < 1e-6
+    assert hm["container_count"] == 2.0
+    assert hm["stopped_entity_count"] == 1
+
+    pred = FakePred()
+    scaler = FakeScaler()
+    now_dt = datetime.datetime(2026, 12, 15, 10, 0, 0)
+    batch = []
+
+    # Locked entity & newly-booted entity must be skipped before RRD fetch
+    main.process_entity(
+        px, pred, scaler, "100", "LXC",
+        {"lock": "backup", "uptime": 2000, "allocated_cpus": 2, "allocated_ram_mb": 1024},
+        {}, hm, now_dt, prediction_batch=batch,
+    )
+    main.process_entity(
+        px, pred, scaler, "100", "LXC",
+        {"uptime": 120, "allocated_cpus": 2, "allocated_ram_mb": 1024},
+        {}, hm, now_dt, prediction_batch=batch,
+    )
+    assert px.rrd_calls == 0 and not batch
+
+    # Running LXC past boot grace appends to batch and invokes evaluate_and_scale
+    main.process_entity(
+        px, pred, scaler, "100", "LXC",
+        {"uptime": 1200, "allocated_cpus": 2, "allocated_ram_mb": 1024},
+        {}, hm, now_dt, initial_cache={}, prediction_batch=batch,
+    )
+    assert len(batch) == 1 and scaler.lxc_calls == 1
+
+    # VM with check_vm_pending=False skips apply_vm_pending_config; True runs it
+    orig_peaks = main.storage.get_vm_rolling_peaks
+    main.storage.get_vm_rolling_peaks = lambda _id: {"sample_count": 0}
+    try:
+        main.process_entity(
+            px, pred, scaler, "105", "VM",
+            {"uptime": 1200, "allocated_cpus": 2, "allocated_ram_mb": 2048},
+            {}, hm, now_dt, initial_cache={}, check_vm_pending=False, prediction_batch=batch,
+        )
+        assert len(batch) == 2 and scaler.vm_calls == 0
+        main.process_entity(
+            px, pred, scaler, "105", "VM",
+            {"uptime": 1200, "allocated_cpus": 2, "allocated_ram_mb": 2048},
+            {}, hm, now_dt, initial_cache={}, check_vm_pending=True, prediction_batch=batch,
+        )
+        assert len(batch) == 3 and scaler.vm_calls == 1
+    finally:
+        main.storage.get_vm_rolling_peaks = orig_peaks
+
+
+def test_seed_initial_baselines_empty_config_preserves_db():
+    """_seed_initial_baselines must preserve DB baselines when INITIAL_CONFIGS is empty and prune when non-empty."""
+    # pylint: disable=protected-access
+    import sqlite3 as _sq
+    import config
+    import storage as st
+
+    with tempfile.TemporaryDirectory() as tmp:
+        orig_st_db = st.DATABASE_PATH
+        orig_cfg_db = config.DATABASE_PATH
+        orig_conn = st.get_db_connection
+        orig_init_cfgs = st.INITIAL_CONFIGS
+        test_db = os.path.join(tmp, "seed.db")
+        config.DATABASE_PATH = test_db
+        st.DATABASE_PATH = test_db
+
+        def _tmp_conn():
+            c = _sq.connect(test_db, timeout=30.0)
+            c.row_factory = _sq.Row
+            return c
+
+        st.get_db_connection = _tmp_conn
+        try:
+            st.INITIAL_CONFIGS = {"109": {"min_cpus": 4, "min_ram_mb": 4096, "max_cpus": 6, "max_ram_mb": 8192}}
+            st.init_db()
+            assert "109" in st.get_baselines()
+
+            # Empty INITIAL_CONFIGS must NOT wipe existing baselines
+            st.INITIAL_CONFIGS = {}
+            st._seed_initial_baselines()
+            assert "109" in st.get_baselines(), "Empty INITIAL_CONFIGS wiped DB baselines!"
+
+            # Non-empty INITIAL_CONFIGS updates and prunes removed entries
+            st.INITIAL_CONFIGS = {"107": {"min_cpus": 4, "min_ram_mb": 4096, "max_cpus": 6, "max_ram_mb": 8192}}
+            st._seed_initial_baselines()
+            baselines = st.get_baselines()
+            assert "107" in baselines and "109" not in baselines
+        finally:
+            st.INITIAL_CONFIGS = orig_init_cfgs
+            st.get_db_connection = orig_conn
+            st.DATABASE_PATH = orig_st_db
+            config.DATABASE_PATH = orig_cfg_db
+
+
+def test_scaler_failed_api_write_does_not_mutate_state():
+    """When update_lxc_resources returns False, committed budget, _last_seen_alloc, and scale_events must not mutate."""
+    # pylint: disable=protected-access
+    import sqlite3 as _sq
+    import config
+    import storage as st
+    from scaler import Scaler
+
+    class FailingPx:
+        @staticmethod
+        def update_lxc_resources(*_args, **_kwargs):
+            return False
+
+    with tempfile.TemporaryDirectory() as tmp:
+        orig_st_db = st.DATABASE_PATH
+        orig_cfg_db = config.DATABASE_PATH
+        orig_conn = st.get_db_connection
+        test_db = os.path.join(tmp, "failed_write.db")
+        config.DATABASE_PATH = test_db
+        st.DATABASE_PATH = test_db
+
+        def _tmp_conn():
+            c = _sq.connect(test_db, timeout=30.0)
+            c.row_factory = _sq.Row
+            return c
+
+        st.get_db_connection = _tmp_conn
+        try:
+            st.init_db()
+            scaler = Scaler(FailingPx())
+            baseline = {"min_cpus": 1, "min_ram_mb": 512, "max_cpus": 4, "max_ram_mb": 4096}
+            predicted = {"cpu_percent": 10.0, "ram_usage_mb": 2000.0, "recent_peak_ram": 2000.0, "predicted_swap_mb": 0.0}
+            current = {
+                "allocated_cpus": 1, "allocated_ram_mb": 1024.0, "ram_usage_mb": 950.0,
+                "cpu_percent": 10.0, "swap_mb": 0.0, "allocated_swap_mb": 256.0,
+            }
+            host = {
+                "cpu_percent": 10.0, "ram_percent": 30.0, "swap_percent": 0.0, "disk_swap_percent": 0.0,
+                "physical_cpus": 8, "total_ram_mb": 16000.0,
+                "committed_cpus": 4, "committed_ram_mb": 4096.0,
+                "running_committed_cpus": 4, "running_committed_ram_mb": 4096.0,
+            }
+
+            scaler.evaluate_and_scale("100", "LXC", baseline, predicted, current, host_metrics=host)
+            assert host["committed_ram_mb"] == 4096.0
+            assert host["running_committed_ram_mb"] == 4096.0
+            assert scaler._last_seen_alloc["LXC:100"] == (1, 1024.0)
+
+            c = _tmp_conn()
+            try:
+                cnt = c.execute("SELECT COUNT(*) FROM scale_events").fetchone()[0]
+            finally:
+                c.close()
+            assert cnt == 0, f"Expected 0 logged scale events on failed API call, got {cnt}"
+        finally:
+            st.get_db_connection = orig_conn
+            st.DATABASE_PATH = orig_st_db
+            config.DATABASE_PATH = orig_cfg_db
+
+
+def test_scaler_available_ram_cap_and_swap_pressure_reclaim():
+    """Verify AVAILABLE-RAM CAP clamping/blocking and swap-held scale-down vs active host-pressure reclaim."""
+    import config
+    from scaler import Scaler
+
+    class RecordingPx:
+        def __init__(self):
+            self.updates = []
+
+        def update_lxc_resources(self, _id, cpus, ram_mb, swap_mb=None):
+            self.updates.append((cpus, ram_mb, swap_mb))
+            return True
+
+    orig_reserve = config.HOST_RAM_RESERVE_PERCENT
+    orig_max_ram = config.MAX_HOST_RAM_ALLOCATION_PERCENT
+    orig_cooldown = config.SCALE_DOWN_COOLDOWN_CYCLES
+    orig_overcommit = config.MAX_RAM_OVERCOMMIT_RATIO
+    try:
+        config.HOST_RAM_RESERVE_PERCENT = 12.5
+        config.MAX_HOST_RAM_ALLOCATION_PERCENT = 95.0
+        config.SCALE_DOWN_COOLDOWN_CYCLES = 1
+        config.MAX_RAM_OVERCOMMIT_RATIO = 4.0
+
+        # Part A: AVAILABLE-RAM CAP (8192 MB total, 1024 MB reserve)
+        px = RecordingPx()
+        scaler = Scaler(px)
+        baseline = {"min_cpus": 1, "min_ram_mb": 512, "max_cpus": 4, "max_ram_mb": 8192}
+        predicted = {"cpu_percent": 10.0, "ram_usage_mb": 3000.0, "recent_peak_ram": 3000.0, "predicted_swap_mb": 0.0}
+        current = {
+            "allocated_cpus": 1, "allocated_ram_mb": 1024.0, "ram_usage_mb": 950.0,
+            "cpu_percent": 10.0, "swap_mb": 0.0, "allocated_swap_mb": 256.0,
+        }
+
+        # At 75% host RAM (2048 MB free), 1024 MB available after 1024 MB reserve -> clamp 1024+1024 = 2048 MB
+        scaler.evaluate_and_scale(
+            "100", "LXC", baseline, predicted, current,
+            host_metrics={"cpu_percent": 10.0, "ram_percent": 75.0, "disk_swap_percent": 0.0, "physical_cpus": 8, "total_ram_mb": 8192.0},
+        )
+        assert px.updates[-1][1] == 2048, f"Expected AVAILABLE-RAM CAP clamp to 2048, got {px.updates[-1]}"
+
+        # At 90% host RAM (819.2 MB free < 1024 MB reserve) -> scale-up blocked
+        px.updates.clear()
+        scaler.evaluate_and_scale(
+            "100", "LXC", baseline, predicted, current,
+            host_metrics={"cpu_percent": 10.0, "ram_percent": 90.0, "disk_swap_percent": 0.0, "physical_cpus": 8, "total_ram_mb": 8192.0},
+        )
+        assert not px.updates, f"Expected scale-up blocked when free < reserve, got {px.updates}"
+
+        # Part B: Swap-held scale-down vs active host-pressure reclaim
+        px2 = RecordingPx()
+        scaler2 = Scaler(px2)
+        base_sw = {"min_cpus": 4, "min_ram_mb": 4096, "max_cpus": 6, "max_ram_mb": 8192}
+        pred_sw = {"cpu_percent": 5.0, "ram_usage_mb": 2000.0, "recent_peak_ram": 2000.0, "predicted_swap_mb": 0.0}
+        cur_sw = {
+            "allocated_cpus": 4, "allocated_ram_mb": 6000.0, "ram_usage_mb": 2000.0,
+            "cpu_percent": 5.0, "swap_mb": 500.0, "allocated_swap_mb": 2048.0,
+        }
+
+        # Host RAM 50%: swap > 5 MB holds current 6000 MB allocation
+        scaler2.evaluate_and_scale(
+            "109", "LXC", base_sw, pred_sw, cur_sw,
+            host_metrics={"cpu_percent": 10.0, "ram_percent": 50.0, "disk_swap_percent": 0.0, "physical_cpus": 8, "total_ram_mb": 16000.0},
+        )
+        assert not px2.updates, f"Expected swap-held scale-down at 50% host RAM, got {px2.updates}"
+
+        # Host RAM 85% (> 80%): active host-pressure reclaim reduces idle container to floor (4096 MB)
+        scaler2.evaluate_and_scale(
+            "109", "LXC", base_sw, pred_sw, cur_sw,
+            host_metrics={"cpu_percent": 10.0, "ram_percent": 85.0, "disk_swap_percent": 0.0, "physical_cpus": 8, "total_ram_mb": 16000.0},
+        )
+        assert px2.updates and px2.updates[-1][1] == 4096, f"Expected host-pressure reclaim to 4096, got {px2.updates}"
+    finally:
+        config.HOST_RAM_RESERVE_PERCENT = orig_reserve
+        config.MAX_HOST_RAM_ALLOCATION_PERCENT = orig_max_ram
+        config.SCALE_DOWN_COOLDOWN_CYCLES = orig_cooldown
+        config.MAX_RAM_OVERCOMMIT_RATIO = orig_overcommit
+
+
 if __name__ == "__main__":
     print("Running Mock AI Predictor Tests...")
     test_scale_event_logging()
@@ -1888,4 +2660,16 @@ if __name__ == "__main__":
     test_cleanup_prunes_old_scale_events()
     test_database_path_is_absolute()
     test_models_dir_is_absolute()
+    test_proxmox_api_get_vm_config_merges_pending_and_handles_pending_error()
+    test_proxmox_api_update_lxc_lock_bails_immediately_and_retries_transient()
+    test_proxmox_api_update_vm_preserves_multisocket_vcpus()
+    test_proxmox_api_local_disk_swap_and_committed_cache()
+    test_train_and_predict_end_to_end_lgb_parity()
+    test_predictor_model_cache_hot_reload_and_eviction()
+    test_train_models_gap_rejection_and_exact_2min_horizon()
+    test_prediction_record_sql_round_trip()
+    test_process_entity_guards_and_build_host_metrics()
+    test_seed_initial_baselines_empty_config_preserves_db()
+    test_scaler_failed_api_write_does_not_mutate_state()
+    test_scaler_available_ram_cap_and_swap_pressure_reclaim()
     print("All mock tests passed!")

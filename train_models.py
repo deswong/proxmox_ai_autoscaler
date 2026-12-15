@@ -221,13 +221,14 @@ def train_for_entity(
     PREDICTION_HORIZON = 2
     LOOKBACK = 15
 
-    for i in range(LOOKBACK, len(valid_metrics) - PREDICTION_HORIZON):
-        window_with_target = valid_metrics[i - LOOKBACK : i + PREDICTION_HORIZON + 1]
+    for i in range(LOOKBACK, len(valid_metrics) - PREDICTION_HORIZON + 1):
+        target_idx = i + PREDICTION_HORIZON - 1
+        window_with_target = valid_metrics[i - LOOKBACK : target_idx + 1]
         if not _is_contiguous_window(window_with_target):
             continue
 
         past_window = valid_metrics[i - LOOKBACK : i]
-        target = valid_metrics[i + PREDICTION_HORIZON]
+        target = valid_metrics[target_idx]
 
         # Flatten the 15 past intervals into 90 features (6 per interval).
         # Disk and network fields default to 0.0 when absent from historical RRD data.
