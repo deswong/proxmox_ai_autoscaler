@@ -369,7 +369,7 @@ def test_scaler_small_deficit_triggers_update():
             self.last_update = None
 
         def get_host_usage(self):
-            return {"cpu_percent": 5.0, "ram_percent": 20.0, "total_ram_mb": 64000}
+            return {"cpu_percent": 5.0, "ram_percent": 20.0, "total_ram_mb": 64000, "physical_cpus": 8}
 
         def update_lxc_resources(self, _lxc_id, cpus, ram_mb, swap_mb=0):  # pylint: disable=unused-argument
             self.last_update = {"cpus": cpus, "ram_mb": ram_mb}
@@ -377,11 +377,8 @@ def test_scaler_small_deficit_triggers_update():
     px = MockProxmoxClient()
     scaler = Scaler(px)
 
-    # Scenario: LXC needs ~540 MB but was allocated 500 MB -> 40 MB gap
-    # peak = 415 MB -> desired = 415 * 1.30 = 539.5 -> int = 539, rounded to 539
-    # diff = |539 - 500| = 39 MB < old 64 MB threshold but >= new 32 MB threshold
-    # Use a slightly higher peak so the diff is clearly >=32 MB
-    # peak = 420 MB -> desired = 420 * 1.30 = 546 -> diff = 46 >= 32 -> should update
+    # Scenario: LXC needs ~547 MB (445 * ~1.2294) but was allocated 500 MB -> 47 MB gap
+    # diff >= 32 MB and < old 64 MB threshold -> must trigger a RAM update without CPU change
     baseline = {
         "min_cpus": 1,
         "max_cpus": 8,
@@ -392,7 +389,7 @@ def test_scaler_small_deficit_triggers_update():
         "cpu_percent": 10.0,
         "ram_usage_mb": 400.0,
         "recent_peak_cpu": 12.0,
-        "recent_peak_ram": 420.0,
+        "recent_peak_ram": 445.0,
     }
     current_metrics = {
         "allocated_cpus": 2,
@@ -402,11 +399,15 @@ def test_scaler_small_deficit_triggers_update():
 
     scaler.evaluate_and_scale("202", "LXC", baseline, predicted, current_metrics)
 
-    print("\nTesting Small Deficit Triggers Update (46 MB gap, new 32 MB threshold):")
+    print("\nTesting Small Deficit Triggers Update (47 MB gap, new 32 MB threshold):")
     print(f"Update Requested: {px.last_update}")
 
     assert px.last_update is not None, (
-        "Scaler should issue update for a 46 MB deficit (above 32 MB threshold)"
+        "Scaler should issue update for a 47 MB deficit (above 32 MB threshold)"
+    )
+    assert px.last_update["cpus"] == 2
+    assert 532 <= px.last_update["ram_mb"] < 564, (
+        f"Expected RAM between 532 and 563 MB, got {px.last_update['ram_mb']}"
     )
 
 
@@ -1945,13 +1946,14 @@ def test_proxmox_api_update_lxc_lock_bails_immediately_and_retries_transient():
 
 
 def test_proxmox_api_update_vm_preserves_multisocket_vcpus():
-    """update_vm_resources must preserve active sockets*cores for vcpus when sockets=None."""
+    """update_vm_resources writes vcpus only when hotplug_cpu=True and clears stale vcpus otherwise."""
     from proxmox_api import ProxmoxClient
 
     class FakeQemuItem:
         def __init__(self):
             self.put_calls = []
             self.config_get_calls = 0
+            self.cfg = {"cores": 2, "memory": 4096, "sockets": 2, "hotplug": "disk,network,usb,cpu"}
 
             class _Config:
                 def __init__(self, outer):
@@ -1959,7 +1961,7 @@ def test_proxmox_api_update_vm_preserves_multisocket_vcpus():
 
                 def get(self):
                     self.outer.config_get_calls += 1
-                    return {"cores": 2, "memory": 4096, "sockets": 2}
+                    return dict(self.outer.cfg)
 
                 def put(self, **kwargs):
                     self.outer.put_calls.append(kwargs)
@@ -1977,15 +1979,24 @@ def test_proxmox_api_update_vm_preserves_multisocket_vcpus():
     client.proxmox = True
     client.node = type("_Node", (), {"qemu": lambda _self, _id: item})()
 
-    ok = client.update_vm_resources("105", cpus=3, ram_mb=6144)
-    assert ok is True
+    # Case 1: hotplug=cpu, sockets=None -> preserves active sockets=2, writes vcpus=6
+    assert client.update_vm_resources("105", cpus=3, ram_mb=6144) is True
     assert item.config_get_calls == 1
     assert item.put_calls[-1] == {"cores": 3, "memory": 6144, "vcpus": 6}
 
-    ok2 = client.update_vm_resources("105", cpus=3, ram_mb=6144, sockets=1)
-    assert ok2 is True
-    assert item.config_get_calls == 1, "Explicit sockets should not re-query config"
+    # Case 2: hotplug=cpu, explicit sockets=1 -> writes vcpus=3, sockets=1
+    assert client.update_vm_resources("105", cpus=3, ram_mb=6144, sockets=1) is True
     assert item.put_calls[-1] == {"cores": 3, "memory": 6144, "vcpus": 3, "sockets": 1}
+
+    # Case 3: hotplug without cpu, stale vcpus=4 -> deletes stale vcpus
+    item.cfg = {"cores": 2, "memory": 4096, "sockets": 1, "hotplug": "disk,network,usb", "vcpus": 4}
+    assert client.update_vm_resources("105", cpus=2, ram_mb=4096) is True
+    assert item.put_calls[-1] == {"cores": 2, "memory": 4096, "delete": "vcpus"}
+
+    # Case 4: hotplug without cpu, no vcpus -> writes neither vcpus nor delete
+    item.cfg = {"cores": 2, "memory": 4096, "sockets": 1, "hotplug": "disk,network,usb"}
+    assert client.update_vm_resources("105", cpus=2, ram_mb=4096) is True
+    assert item.put_calls[-1] == {"cores": 2, "memory": 4096}
 
 
 def test_proxmox_api_local_disk_swap_and_committed_cache():
@@ -2616,6 +2627,237 @@ def test_scaler_available_ram_cap_and_swap_pressure_reclaim():
         config.MAX_RAM_OVERCOMMIT_RATIO = orig_overcommit
 
 
+def test_vm_config_guards_balloon_numa_hotplug_alignment():
+    """Verify PVE9 memory parsing, balloon floor, custom numaX RAM skip, and hotplug DIMM alignment."""
+    from proxmox_api import ProxmoxClient
+    from scaler import Scaler
+
+    class FakeQemuItem:
+        def __init__(self):
+            class _Config:
+                @staticmethod
+                def get():
+                    return {
+                        "cores": 2, "memory": "current=4096,maxmem=8192", "sockets": 1,
+                        "balloon": 4096, "hotplug": "disk,network,memory",
+                        "numa": 1, "numa0": "cpus=0-1,memory=4096", "hugepages": "2", "vcpus": 2,
+                    }
+
+            class _Pending:
+                @staticmethod
+                def get():
+                    return []
+
+            self.config = _Config()
+            self.pending = _Pending()
+
+    client = ProxmoxClient.__new__(ProxmoxClient)
+    client.proxmox = True
+    client.node = type("_Node", (), {"qemu": lambda _self, _id: FakeQemuItem()})()
+    parsed = client.get_vm_config("105")
+    assert parsed["ram_mb"] == 4096
+    assert parsed["balloon"] == 4096
+    assert parsed["hotplug_memory"] is True
+    assert parsed["hotplug_cpu"] is False
+    assert parsed["numa"] is True
+    assert parsed["has_custom_numa"] is True
+    assert parsed["hugepages"] == "2"
+    assert parsed["vcpus"] == 2
+
+    class MockPx:
+        def __init__(self, vm_cfg):
+            self.vm_cfg = vm_cfg
+            self.updates = []
+
+        @staticmethod
+        def get_host_usage():
+            return {"cpu_percent": 20.0, "ram_percent": 30.0, "total_ram_mb": 64000.0, "physical_cpus": 8}
+
+        def get_vm_config(self, _vm_id):
+            return dict(self.vm_cfg)
+
+        def update_vm_resources(self, _vm_id, cpus, ram_mb, sockets=None):
+            self.updates.append({"cpus": cpus, "ram_mb": ram_mb, "sockets": sockets})
+            return True
+
+    base = {"min_cpus": 1, "max_cpus": 8, "min_ram_mb": 1024, "max_ram_mb": 32768}
+    cur = {"allocated_cpus": 2, "allocated_ram_mb": 8192.0, "ram_usage_mb": 1500.0, "cpu_percent": 20.0}
+    pred = {"cpu_percent": 20.0, "ram_usage_mb": 1500.0, "recent_peak_ram": 1500.0}
+
+    # Balloon floor: peak 1500 MB (*1.3 = 1950) clamped up to balloon=4096
+    px_bal = MockPx({"cores": 2, "ram_mb": 8192, "sockets": 1, "balloon": 4096, "hotplug_memory": False})
+    Scaler(px_bal).apply_vm_pending_config("105", base, pred, cur, {"peak_cpu_pct": 20.0, "peak_ram_mb": 1500.0, "sample_count": 100})
+    assert px_bal.updates and px_bal.updates[-1]["ram_mb"] == 4096, f"Expected balloon floor 4096, got {px_bal.updates}"
+
+    # Custom numaX: keep config_ram_mb untouched even when rolling peak wants resize
+    px_numa = MockPx({"cores": 2, "ram_mb": 4096, "sockets": 1, "balloon": 0, "has_custom_numa": True})
+    Scaler(px_numa).apply_vm_pending_config(
+        "105", base, pred, cur, {"peak_cpu_pct": 95.0, "peak_ram_mb": 6000.0, "sample_count": 100}
+    )
+    assert px_numa.updates and px_numa.updates[-1]["ram_mb"] == 4096
+
+    # Hotplug memory alignment: 3900 -> 4096 (512 MB step), and >16384 -> 1024 MB step
+    px_hp = MockPx({"cores": 2, "ram_mb": 2048, "sockets": 1, "balloon": 0, "hotplug_memory": True})
+    Scaler(px_hp).apply_vm_pending_config("105", base, pred, cur, {"peak_cpu_pct": 20.0, "peak_ram_mb": 3000.0, "sample_count": 100})
+    assert px_hp.updates[-1]["ram_mb"] == 4096, f"Expected 512 MB alignment to 4096, got {px_hp.updates}"
+
+    px_hp2 = MockPx({"cores": 2, "ram_mb": 2048, "sockets": 1, "balloon": 0, "hotplug_memory": True})
+    Scaler(px_hp2).apply_vm_pending_config("105", base, pred, cur, {"peak_cpu_pct": 20.0, "peak_ram_mb": 14000.0, "sample_count": 100})
+    # 14000 * 1.3 = 18200 -> aligned to 1024 MB step -> 18432
+    assert px_hp2.updates[-1]["ram_mb"] == 18432, f"Expected 1024 MB alignment to 18432, got {px_hp2.updates}"
+
+
+def test_update_vm_and_lxc_prewrite_validation_rejects_invalid_configs():
+    """Pre-write checks must reject invalid CPU/RAM/swap values and clamp VM RAM to balloon."""
+    # pylint: disable=protected-access
+    from proxmox_api import ProxmoxClient
+
+    class FakeItem:
+        def __init__(self, cfg):
+            self.cfg = cfg
+            self.put_calls = []
+
+            class _Config:
+                def __init__(self, outer):
+                    self.outer = outer
+
+                def get(self):
+                    return dict(self.outer.cfg)
+
+                def put(self, **kwargs):
+                    self.outer.put_calls.append(kwargs)
+
+            class _Pending:
+                @staticmethod
+                def get():
+                    return []
+
+            self.config = _Config(self)
+            self.pending = _Pending()
+
+    vm_item = FakeItem({"cores": 2, "memory": 4096, "sockets": 2, "balloon": 2048, "hotplug": "disk"})
+    lxc_item = FakeItem({"cores": 1, "memory": 512, "swap": 256})
+
+    client = ProxmoxClient.__new__(ProxmoxClient)
+    client.proxmox = True
+    client._physical_cpus = 8
+    client.node = type(
+        "_Node", (),
+        {"qemu": lambda _self, _id: vm_item, "lxc": lambda _self, _id: lxc_item},
+    )()
+
+    # Invalid VM parameters: 0 cpus, <16 MB RAM, or vcpus > _physical_cpus (5*2=10 > 8)
+    assert client.update_vm_resources("105", cpus=0, ram_mb=2048) is False
+    assert client.update_vm_resources("105", cpus=2, ram_mb=8) is False
+    assert client.update_vm_resources("105", cpus=5, ram_mb=2048) is False
+    assert not vm_item.put_calls
+
+    # RAM below balloon gets clamped up to balloon=2048 before put
+    assert client.update_vm_resources("105", cpus=2, ram_mb=1024) is True
+    assert vm_item.put_calls[-1]["memory"] == 2048
+
+    # Invalid LXC parameters: 0 cpus, <16 MB RAM, negative swap
+    assert client.update_lxc_resources("100", cpus=0, ram_mb=512) is False
+    assert client.update_lxc_resources("100", cpus=1, ram_mb=8) is False
+    assert client.update_lxc_resources("100", cpus=1, ram_mb=512, swap_mb=-1) is False
+    assert not lxc_item.put_calls
+
+
+def test_anti_overallocation_vm_guards_and_cycle_free_ram_tracking():
+    """Verify outer physical_cpus cap, single-entity RAM cap, VM overcommit guards, and cycle free-RAM tracking."""
+    import config
+    from scaler import Scaler
+
+    class RecordingPx:
+        def __init__(self):
+            self.lxc_updates = []
+            self.vm_updates = []
+
+        @staticmethod
+        def get_vm_config(_vm_id):
+            return {"cores": 2, "ram_mb": 2048, "sockets": 1, "active_cores": 2, "active_sockets": 1}
+
+        def update_lxc_resources(self, lxc_id, cpus, ram_mb, swap_mb=None):
+            self.lxc_updates.append((lxc_id, cpus, ram_mb, swap_mb))
+            return True
+
+        def update_vm_resources(self, vm_id, cpus, ram_mb, sockets=None):
+            self.vm_updates.append((vm_id, cpus, ram_mb, sockets))
+            return True
+
+    orig_reserve = config.HOST_RAM_RESERVE_PERCENT
+    orig_max_ram = config.MAX_HOST_RAM_ALLOCATION_PERCENT
+    orig_overcommit = config.MAX_RAM_OVERCOMMIT_RATIO
+    try:
+        config.HOST_RAM_RESERVE_PERCENT = 15.0
+        config.MAX_HOST_RAM_ALLOCATION_PERCENT = 95.0
+        config.MAX_RAM_OVERCOMMIT_RATIO = 4.0
+
+        # 1. Outer physical_cpus cap overrides misconfigured min_cpus > physical_cpus
+        px = RecordingPx()
+        scaler = Scaler(px)
+        bad_base = {"min_cpus": 12, "max_cpus": 16, "min_ram_mb": 1024, "max_ram_mb": 16384}
+        host_10g = {"cpu_percent": 10.0, "ram_percent": 10.0, "disk_swap_percent": 0.0, "physical_cpus": 8, "total_ram_mb": 10000.0}
+        scaler.evaluate_and_scale(
+            "100", "LXC", bad_base,
+            {"cpu_percent": 50.0, "ram_usage_mb": 12000.0, "recent_peak_ram": 12000.0, "predicted_swap_mb": 0.0},
+            {
+                "allocated_cpus": 2, "allocated_ram_mb": 1024.0, "ram_usage_mb": 1000.0,
+                "cpu_percent": 50.0, "swap_mb": 0.0, "allocated_swap_mb": 256.0,
+            },
+            host_metrics=dict(host_10g),
+        )
+        assert px.lxc_updates[-1][1] == 8, f"Expected LXC CPUs clamped to physical_cpus=8, got {px.lxc_updates[-1]}"
+        # 2. Single-entity RAM cap clamps 15600 -> <= 8500 (10000 - 15% reserve)
+        assert px.lxc_updates[-1][2] <= 8500, f"Expected single-entity RAM <= 8500, got {px.lxc_updates[-1]}"
+
+        # Same physical_cpus outer cap + committed budget enforcement on apply_vm_pending_config
+        config.MAX_RAM_OVERCOMMIT_RATIO = 1.0
+        vm_host = {
+            "cpu_percent": 10.0, "ram_percent": 20.0, "disk_swap_percent": 0.0,
+            "physical_cpus": 8, "total_ram_mb": 10000.0,
+            "committed_cpus": 4, "committed_ram_mb": 7500.0,
+            "running_committed_cpus": 4, "running_committed_ram_mb": 7500.0,
+        }
+        scaler.apply_vm_pending_config(
+            "105", bad_base,
+            {"cpu_percent": 90.0, "ram_usage_mb": 5000.0, "recent_peak_ram": 5000.0},
+            {"allocated_cpus": 2, "allocated_ram_mb": 2048.0, "ram_usage_mb": 2000.0, "cpu_percent": 90.0},
+            {"peak_cpu_pct": 90.0, "peak_ram_mb": 5000.0, "sample_count": 200},
+            host_metrics=vm_host,
+        )
+        # Budget is 8500 MB (7500 used -> +1000 MB left => 2048+1000 = 3048 MB), CPUs clamped to 8
+        assert px.vm_updates[-1][1] <= 8
+        assert px.vm_updates[-1][2] == 3048, f"Expected VM RAM clamped by committed budget to 3048, got {px.vm_updates[-1]}"
+        assert vm_host["committed_ram_mb"] == 8500.0
+
+        # 3. Same-cycle AVAILABLE-RAM CAP shares free RAM pool (no double-spending across containers)
+        config.HOST_RAM_RESERVE_PERCENT = 12.5
+        config.MAX_RAM_OVERCOMMIT_RATIO = 4.0
+        px2 = RecordingPx()
+        scaler2 = Scaler(px2)
+        shared_host = {
+            "cpu_percent": 10.0, "ram_percent": 75.0, "disk_swap_percent": 0.0,
+            "physical_cpus": 8, "total_ram_mb": 8192.0,  # 2048 free - 1024 reserve = 1024 MB available
+        }
+        base_ok = {"min_cpus": 1, "max_cpus": 4, "min_ram_mb": 512, "max_ram_mb": 8192}
+        pred_up = {"cpu_percent": 10.0, "ram_usage_mb": 3000.0, "recent_peak_ram": 3000.0, "predicted_swap_mb": 0.0}
+        cur_up = {
+            "allocated_cpus": 1, "allocated_ram_mb": 1024.0, "ram_usage_mb": 950.0,
+            "cpu_percent": 10.0, "swap_mb": 0.0, "allocated_swap_mb": 256.0,
+        }
+
+        scaler2.evaluate_and_scale("101", "LXC", base_ok, pred_up, dict(cur_up), host_metrics=shared_host)
+        assert px2.lxc_updates[-1][2] == 2048, f"First LXC should get +1024 MB -> 2048, got {px2.lxc_updates}"
+
+        scaler2.evaluate_and_scale("102", "LXC", base_ok, pred_up, dict(cur_up), host_metrics=shared_host)
+        assert len(px2.lxc_updates) == 1, f"Second LXC must not double-spend same free RAM: {px2.lxc_updates}"
+    finally:
+        config.HOST_RAM_RESERVE_PERCENT = orig_reserve
+        config.MAX_HOST_RAM_ALLOCATION_PERCENT = orig_max_ram
+        config.MAX_RAM_OVERCOMMIT_RATIO = orig_overcommit
+
+
 if __name__ == "__main__":
     print("Running Mock AI Predictor Tests...")
     test_scale_event_logging()
@@ -2672,4 +2914,7 @@ if __name__ == "__main__":
     test_seed_initial_baselines_empty_config_preserves_db()
     test_scaler_failed_api_write_does_not_mutate_state()
     test_scaler_available_ram_cap_and_swap_pressure_reclaim()
+    test_vm_config_guards_balloon_numa_hotplug_alignment()
+    test_update_vm_and_lxc_prewrite_validation_rejects_invalid_configs()
+    test_anti_overallocation_vm_guards_and_cycle_free_ram_tracking()
     print("All mock tests passed!")

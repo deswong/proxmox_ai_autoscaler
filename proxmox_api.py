@@ -24,6 +24,7 @@ class ProxmoxClient:
         self._last_raw_lxcs = None
         self._last_raw_vms = None
         self._last_raw_ts = 0.0
+        self._physical_cpus = None
         try:
             self.proxmox = ProxmoxAPI(
                 PROXMOX_HOST,
@@ -45,6 +46,29 @@ class ProxmoxClient:
     def _is_lock_error(err: Exception) -> bool:
         """Returns True when Proxmox rejected an operation because the guest is locked."""
         return "is locked" in str(err).lower()
+
+    @staticmethod
+    def _parse_memory_mb(raw, default: int = 512) -> int:
+        """Parses Proxmox memory config values (int, numeric string, or PVE9 property string)."""
+        result = default
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            result = int(raw)
+        elif raw is not None and not isinstance(raw, bool):
+            text = str(raw).strip()
+            if text.isdigit():
+                result = int(text)
+            elif text:
+                for part in text.split(","):
+                    part = part.strip()
+                    if part.startswith("current="):
+                        val = part.split("=", 1)[1].strip()
+                        if val.isdigit():
+                            result = int(val)
+                            break
+                    elif "=" not in part and part.isdigit():
+                        result = int(part)
+                        break
+        return result
 
     @staticmethod
     def _read_local_disk_swap_percent(fallback_swap_percent: float) -> tuple:
@@ -124,6 +148,7 @@ class ProxmoxClient:
 
             # Physical CPU count for overcommit ratio computation
             physical_cpus = int(status.get("cpuinfo", {}).get("cpus", 1)) or 1
+            self._physical_cpus = physical_cpus
 
             return {
                 "cpu_percent": float(cpu_percent),
@@ -145,6 +170,13 @@ class ProxmoxClient:
     def update_lxc_resources(self, lxc_id: str, cpus: int, ram_mb: int, swap_mb: int = None):
         """Updates the CPU cores, RAM allocation, and optionally swap cap of a running LXC."""
         if not self.proxmox:
+            return False
+
+        if int(cpus) < 1 or int(ram_mb) < 16 or (swap_mb is not None and int(swap_mb) < 0):
+            logger.error(
+                f"[LXC {lxc_id}] Refusing invalid resource config: "
+                f"cpus={cpus}, ram_mb={ram_mb}, swap_mb={swap_mb}"
+            )
             return False
 
         max_retries = 3
@@ -355,23 +387,48 @@ class ProxmoxClient:
         if not self.proxmox:
             return False
 
+        if int(cpus) < 1 or int(ram_mb) < 16 or (sockets is not None and int(sockets) < 1):
+            logger.error(
+                f"[VM {vm_id}] Refusing invalid resource config: "
+                f"cpus={cpus}, ram_mb={ram_mb}, sockets={sockets}"
+            )
+            return False
+
         max_retries = 3
+        vm_cfg = self.get_vm_config(vm_id) or {}
         effective_sockets = (
             int(sockets)
             if sockets is not None
-            else int((self.get_vm_config(vm_id) or {}).get("sockets", 1) or 1)
+            else int(vm_cfg.get("sockets", 1) or 1)
         )
+        total_vcpus = int(cpus) * effective_sockets
+
+        physical_cpus = getattr(self, "_physical_cpus", None)
+        if physical_cpus and total_vcpus > physical_cpus:
+            logger.error(
+                f"[VM {vm_id}] Refusing VM config: {total_vcpus} vCPUs "
+                f"exceeds host physical_cpus ({physical_cpus})."
+            )
+            return False
+
+        balloon = int(vm_cfg.get("balloon", 0) or 0)
+        if balloon > 0 and int(ram_mb) < balloon:
+            logger.warning(
+                f"[VM {vm_id}] Clamping memory {ram_mb} MB up to balloon floor {balloon} MB."
+            )
+            ram_mb = balloon
 
         for attempt in range(max_retries):
             try:
-                # Requires Hotplug to be enabled in Proxmox VM Hardware configs
-                # Always write vcpus equal to the new total vCPU count (cores × sockets).
-                # QEMU requires vcpus ≤ cores × sockets; omitting this leaves stale
-                # vcpus values from prior configs that can block VM start/shutdown.
-                total_vcpus = int(cpus) * effective_sockets
-                kwargs = {"cores": int(cpus), "memory": int(ram_mb), "vcpus": total_vcpus}
+                # Only write `vcpus` when CPU hotplug is active; otherwise let Proxmox
+                # derive sockets * cores and clear any stale `vcpus` to prevent boot traps.
+                kwargs = {"cores": int(cpus), "memory": int(ram_mb)}
                 if sockets is not None:
                     kwargs["sockets"] = int(sockets)
+                if vm_cfg.get("hotplug_cpu"):
+                    kwargs["vcpus"] = total_vcpus
+                elif vm_cfg.get("vcpus") is not None:
+                    kwargs["delete"] = "vcpus"
                 self.node.qemu(vm_id).config.put(**kwargs)
                 log_msg = (
                     f"[VM {vm_id}] Successfully updated resources: "
@@ -397,39 +454,70 @@ class ProxmoxClient:
 
     def get_vm_config(self, vm_id: str) -> dict:
         """
-        Retrieves the exact configuration (CPU cores, RAM, sockets) of a VM, checking both active
-        and pending settings to avoid redundant API write loops.
+        Retrieves the exact configuration (CPU cores, RAM, sockets, balloon, hotplug, NUMA)
+        of a VM, checking both active and pending settings to avoid redundant API write loops.
         """
         if not self.proxmox:
             return {}
         try:
             config = self.node.qemu(vm_id).config.get()
             active_cores = int(config.get("cores", 1))
-            active_ram_mb = int(config.get("memory", 512))
+            active_ram_mb = self._parse_memory_mb(config.get("memory", 512))
             active_sockets = int(config.get("sockets", 1))
 
             cpus = active_cores
             ram_mb = active_ram_mb
             sockets = active_sockets
+            balloon = int(config.get("balloon", 0) or 0)
+            hotplug = str(config.get("hotplug", "disk,network,usb"))
+            numa = bool(int(config.get("numa", 0) or 0))
+            has_custom_numa = any(
+                bool(config.get(f"numa{i}")) for i in range(8)
+            )
+            hugepages = config.get("hugepages")
+            vcpus = int(config["vcpus"]) if config.get("vcpus") else None
 
             # Query pending configuration changes if available
             try:
                 pending_items = self.node.qemu(vm_id).pending.get()
                 for item in pending_items:
                     key = item.get("key")
+                    if key == "vcpus" and item.get("delete"):
+                        vcpus = None
+                    if key and key.startswith("numa") and len(key) == 5 and key[4].isdigit():
+                        if item.get("delete"):
+                            has_custom_numa = False
+                        elif item.get("pending") is not None:
+                            has_custom_numa = True
                     if "pending" in item and item["pending"] is not None:
+                        pend = item["pending"]
                         if key == "cores":
-                            cpus = int(item["pending"])
+                            cpus = int(pend)
                         elif key == "memory":
-                            ram_mb = int(item["pending"])
+                            ram_mb = self._parse_memory_mb(pend, default=ram_mb)
                         elif key == "sockets":
-                            sockets = int(item["pending"])
+                            sockets = int(pend)
+                        elif key == "balloon":
+                            balloon = int(pend or 0)
+                        elif key == "hotplug":
+                            hotplug = str(pend)
+                        elif key == "numa":
+                            numa = bool(int(pend or 0))
+                        elif key == "hugepages":
+                            hugepages = pend
+                        elif key == "vcpus":
+                            vcpus = int(pend) if pend else None
             except Exception as pending_err:
                 logger.warning(
                     f"[VM {vm_id}] Could not query pending config "
                     f"(will use active config as baseline): {pending_err}"
                 )
 
+            hotplug_tokens = (
+                set()
+                if hotplug.strip() in ("", "0")
+                else {t.strip().lower() for t in hotplug.split(",") if t.strip()}
+            )
             return {
                 "cores": cpus,       # cores per socket (from 'cores' or pending config key)
                 "ram_mb": ram_mb,
@@ -439,6 +527,14 @@ class ProxmoxClient:
                 "active_ram_mb": active_ram_mb,
                 "active_sockets": active_sockets,
                 "active_total_vcpus": active_cores * active_sockets,
+                "balloon": balloon,
+                "hotplug": hotplug,
+                "hotplug_cpu": "cpu" in hotplug_tokens,
+                "hotplug_memory": "memory" in hotplug_tokens,
+                "numa": numa,
+                "has_custom_numa": has_custom_numa,
+                "hugepages": hugepages,
+                "vcpus": vcpus,
             }
         except Exception as e:
             logger.error(f"Failed to fetch config for VM {vm_id}: {e}")

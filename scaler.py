@@ -16,6 +16,46 @@ CONTAINER_IDLE_ALLOCATION_RATIO = 0.5
 ACTIVE_SCALEDOWN_HEADROOM_RATIO = 1.5
 
 
+def _resolve_physical_cpus(host_metrics: dict, fallback: int) -> int:
+    """Returns host physical CPU count, ignoring missing/empty-fallback sentinel values."""
+    raw = host_metrics.get("physical_cpus")
+    if raw is None:
+        return max(int(fallback), 1)
+    if int(raw) == 1 and host_metrics.get("total_ram_mb", -1) == 0.0:
+        return max(int(fallback), 1)
+    return max(int(raw), 1)
+
+
+def _round_to_step(val: int, step: int, floor_val: int, ceiling: int = None) -> int:
+    """Rounds val up to step (or down if rounding up exceeds ceiling while staying >= floor_val)."""
+    if step <= 1:
+        return max(val, floor_val)
+    up = ((val + step - 1) // step) * step
+    if ceiling is not None and up > ceiling:
+        down = (ceiling // step) * step
+        if down >= floor_val:
+            return down
+    return up
+
+
+def _align_vm_memory_mb(
+    ram_mb: int, vm_config: dict, target_sockets: int, max_ram_ceiling: int = None
+) -> int:
+    """Aligns VM RAM to Proxmox DIMM/hugepages/NUMA step requirements when enabled."""
+    val = int(ram_mb)
+    if vm_config.get("hotplug_memory"):
+        val = max(val, 1024)
+        step = 512 if val <= 16384 else 1024
+        return _round_to_step(val, step, 1024, max_ram_ceiling)
+    if vm_config.get("hugepages"):
+        hp_step = 1024 if str(vm_config["hugepages"]) == "1024" else 2
+        step = math.lcm(hp_step, max(int(target_sockets), 1))
+        return _round_to_step(val, step, 1024, max_ram_ceiling)
+    if vm_config.get("numa") and target_sockets > 1:
+        return _round_to_step(val, int(target_sockets), 1024, max_ram_ceiling)
+    return val
+
+
 class Scaler:
     def __init__(self, proxmox_client: ProxmoxClient):
         self.px = proxmox_client
@@ -138,7 +178,7 @@ class Scaler:
                 target_swap = safe_floor
         return target_swap
 
-    def _apply_capacity_guards(
+    def _apply_capacity_guards(  # pylint: disable=unused-argument
         self,
         entity_type: str,
         entity_id: str,
@@ -151,7 +191,7 @@ class Scaler:
         """Enforces physical host limits, live free-RAM reserve, and overcommit budgets."""
         alloc_cpus = int(current_metrics["allocated_cpus"])
         alloc_ram_mb = float(current_metrics["allocated_ram_mb"])
-        physical_cpus = max(int(host_metrics.get("physical_cpus", 1)), 1)
+        physical_cpus = _resolve_physical_cpus(host_metrics, max(alloc_cpus, target_cpus))
         total_ram_mb = host_metrics.get("total_ram_mb", 0.0)
         host_ram_pct = host_metrics.get("ram_percent", 0.0)
         host_cpu_pct = host_metrics["cpu_percent"]
@@ -189,8 +229,18 @@ class Scaler:
 
         if total_ram_mb > 0 and target_ram > alloc_ram_mb:
             reserved_mb = total_ram_mb * (config.HOST_RAM_RESERVE_PERCENT / 100.0)
+            single_entity_max_ram = max(int(alloc_ram_mb), int(total_ram_mb - reserved_mb))
+            if target_ram > single_entity_max_ram:
+                logger.warning(
+                    f"[{entity_type} {entity_id}] SINGLE-ENTITY RAM CAP: Scaling to {target_ram} MB "
+                    f"exceeds physical usable RAM ({single_entity_max_ram} MB after "
+                    f"{config.HOST_RAM_RESERVE_PERCENT:.0f}% reserve). Clamping to {single_entity_max_ram} MB."
+                )
+                target_ram = single_entity_max_ram
+
             host_free_mb = total_ram_mb * (1.0 - host_ram_pct / 100.0)
-            available_for_scale = host_free_mb - reserved_mb
+            cycle_ram_used = float(host_metrics.get("_cycle_ram_allocated_mb", 0.0))
+            available_for_scale = host_free_mb - reserved_mb - cycle_ram_used
             if available_for_scale <= 0:
                 logger.warning(
                     f"[{entity_type} {entity_id}] AVAILABLE-RAM CAP: No headroom left after "
@@ -200,7 +250,7 @@ class Scaler:
                 target_ram = int(alloc_ram_mb)
             else:
                 ram_ceiling_mb = max(
-                    int(baseline["min_ram_mb"]),
+                    int(alloc_ram_mb),
                     int(alloc_ram_mb + available_for_scale),
                 )
                 target_ram = min(target_ram, ram_ceiling_mb)
@@ -235,7 +285,7 @@ class Scaler:
                 if projected_committed_cpus > max_committable_cpus:
                     available_cpu_budget = max(0, max_committable_cpus - cap_cpus)
                     clamped_cpus = max(
-                        baseline["min_cpus"],
+                        alloc_cpus,
                         min(alloc_cpus + available_cpu_budget, target_cpus),
                     )
                     if clamped_cpus < target_cpus:
@@ -258,7 +308,7 @@ class Scaler:
                 if projected_committed_ram > max_committable_ram:
                     available_ram_budget = max(0.0, max_committable_ram - cap_ram)
                     ram_ceiling_mb = max(
-                        int(baseline["min_ram_mb"]),
+                        int(alloc_ram_mb),
                         min(int(alloc_ram_mb + available_ram_budget), target_ram),
                     )
                     if ram_ceiling_mb < target_ram:
@@ -272,6 +322,7 @@ class Scaler:
                         )
                         target_ram = ram_ceiling_mb
 
+        target_cpus = max(1, min(target_cpus, physical_cpus))
         return target_cpus, target_ram
 
     def evaluate_and_scale(
@@ -304,9 +355,10 @@ class Scaler:
 
         host_ram_pct = host_metrics.get("ram_percent", 0.0)
         safe_ram_limit = min(config.MAX_HOST_RAM_ALLOCATION_PERCENT, 95.0)
-        physical_cpus = max(int(host_metrics.get("physical_cpus", 1)), 1)
-
         alloc_cpus = int(current_metrics["allocated_cpus"])
+        physical_cpus = _resolve_physical_cpus(
+            host_metrics, max(alloc_cpus, int(baseline.get("max_cpus", alloc_cpus)))
+        )
         alloc_ram_mb = float(current_metrics["allocated_ram_mb"])
         key = f"{entity_type}:{entity_id}"
         in_override_grace = self._check_manual_override(
@@ -368,8 +420,8 @@ class Scaler:
             target_ram = min(target_ram, baseline["max_ram_mb"])
 
         target_cpus = max(
-            baseline["min_cpus"],
-            min(desired_cpus, baseline["max_cpus"], physical_cpus),
+            1,
+            min(max(baseline["min_cpus"], min(desired_cpus, baseline["max_cpus"])), physical_cpus),
         )
 
         # Normal RAM scale-down cooldown + hysteresis + manual override protection
@@ -521,6 +573,10 @@ class Scaler:
         for ram_key in ("committed_ram_mb", "running_committed_ram_mb"):
             if ram_key in host_metrics:
                 host_metrics[ram_key] += ram_delta_mb
+        if ram_delta_mb > 0:
+            host_metrics["_cycle_ram_allocated_mb"] = (
+                float(host_metrics.get("_cycle_ram_allocated_mb", 0.0)) + float(ram_delta_mb)
+            )
 
     def apply_vm_pending_config(
         self,
@@ -553,7 +609,9 @@ class Scaler:
 
         if host_metrics is None:
             host_metrics = self.px.get_host_usage()
-        physical_cpus = max(int(host_metrics.get("physical_cpus", alloc_cpus)), 1)
+        physical_cpus = _resolve_physical_cpus(
+            host_metrics, max(int(alloc_cpus), int(baseline.get("max_cpus", alloc_cpus)))
+        )
 
         if hasattr(self.px, "get_vm_config"):
             current_config = self.px.get_vm_config(vm_id) or {}
@@ -600,8 +658,18 @@ class Scaler:
         target_ram = max(target_ram, baseline["min_ram_mb"])
         target_ram = min(target_ram, baseline["max_ram_mb"])
 
+        config_balloon = int(current_config.get("balloon", 0) or 0)
+        if config_balloon > 0:
+            target_ram = max(target_ram, config_balloon)
+
         config_sockets = current_config.get("sockets", 1)
         config_cores = current_config.get("cores", alloc_cpus)
+
+        if current_config.get("has_custom_numa"):
+            logger.warning(
+                f"[VM {vm_id}] Custom numaX topology detected; keeping RAM at {config_ram_mb} MB."
+            )
+            target_ram = int(config_ram_mb)
 
         # Size CPU from the LIVE running vCPU count that actually produced cpu_basis,
         # NEVER from pending config_cores (feeding pending back in causes self-escalation).
@@ -627,8 +695,8 @@ class Scaler:
         needed_cores = step_capped
 
         target_cpus = max(
-            baseline["min_cpus"],
-            min(needed_cores, baseline["max_cpus"], physical_cpus),
+            1,
+            min(max(baseline["min_cpus"], min(needed_cores, baseline["max_cpus"])), physical_cpus),
         )
         if needed_cores > physical_cpus:
             logger.warning(
@@ -637,6 +705,27 @@ class Scaler:
             )
 
         target_sockets = 1
+
+        guard_current = {
+            "allocated_cpus": int(config_cores),
+            "allocated_ram_mb": float(config_ram_mb),
+        }
+        target_cpus, target_ram = self._apply_capacity_guards(
+            "VM", vm_id, target_cpus, target_ram, guard_current, baseline, host_metrics
+        )
+        if config_balloon > 0:
+            target_ram = max(target_ram, min(config_balloon, int(config_ram_mb)))
+
+        total_ram_mb = host_metrics.get("total_ram_mb", 0.0)
+        max_ram_ceiling = (
+            int(total_ram_mb * (1.0 - config.HOST_RAM_RESERVE_PERCENT / 100.0))
+            if total_ram_mb > 0
+            else None
+        )
+        if not current_config.get("has_custom_numa"):
+            target_ram = _align_vm_memory_mb(
+                target_ram, current_config, target_sockets, max_ram_ceiling=max_ram_ceiling
+            )
 
         ram_delta_pct = abs(target_ram - config_ram_mb) / max(config_ram_mb, 1) * 100
         cpu_changed = (target_cpus != config_cores) or (target_sockets != config_sockets)
@@ -664,6 +753,9 @@ class Scaler:
         )
         if not ok:
             return
+        self._consume_committed_budget(
+            host_metrics, target_cpus - config_cores, target_ram - config_ram_mb
+        )
         try:
             storage.log_scale_event(
                 entity_id=vm_id,
